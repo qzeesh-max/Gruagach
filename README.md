@@ -1,6 +1,12 @@
-# Gruagach
+<p align="center">
+  <img src="assets/logo.png" alt="Gruagach logo" width="180" />
+</p>
 
-A **C++26 reflection-powered**, **fork-based**, **conservative-root / precise-heap** garbage collector for **macOS** and **Linux** (ARM64 & x86_64) built with GCC 16 (`-std=c++26 -freflection`).
+<h1 align="center">Gruagach</h1>
+
+<p align="center">
+  A <strong>C++26 reflection-powered</strong>, <strong>fork-based</strong>, <strong>conservative-root / precise-heap</strong> garbage collector for <strong>macOS</strong> and <strong>Linux</strong> (ARM64 &amp; x86_64) built with GCC 16 (<code>-std=c++26 -freflection</code>).
+</p>
 
 ## Design Overview
 
@@ -20,6 +26,55 @@ A **C++26 reflection-powered**, **fork-based**, **conservative-root / precise-he
   - **Linux**: installs an async-signal-safe `SIGRTMIN + 1` handler that records `ucontext_t` registers and parks peer threads on a private futex, enumerates TIDs lock-free via `SYS_getdents64` on `/proc/self/task` (two-pass to catch mid-spawn threads), resolves stack VMAs via `/proc/self/maps`, discovers writable `PT_LOAD` segments via `dl_iterate_phdr`, forks using raw `SYS_clone` (bypassing glibc `pthread_atfork`/`malloc` locks), and immediately wakes all peers via `FUTEX_WAKE_PRIVATE`.
   - The forked child performs strictly async-signal-safe, malloc-free tracing (single `mmap` scratch buffer + iterative heapsort + conservative root scan + precise reflection-driven heap graph trace) and streams unreachable `AllocHeader*` pointers over a pipe back to the parent.
   - The main process drains `pending_deletes_`, executes destructors on the main process, returns memory to the slab allocator, and flushes its TLAB back to central batch lists.
+
+## Allocation Lifecycle
+
+```mermaid
+flowchart TD
+    subgraph Mutator["1. Allocation & Construction (Mutator Thread)"]
+        A["GC_NEW(T, ...) / new (gc_tag for T)"] --> B["Resolve compile-time TypeDescriptor for T"]
+        B --> C{"Block size class"}
+        C -->|"Small (≤ 16 KB)"| D["Pop slot from TLAB (fallback: central batch TreiberStack / 256 KB mmap slab)"]
+        C -->|"Large (> 16 KB)"| E["Direct mmap block"]
+        D --> F["Init AllocHeader (state = Active) & push to intake_stack_"]
+        E --> F
+        F --> G{"Construct T"}
+        G -->|"Success"| H["Live managed object on heap"]
+        G -->|"Throws"| I["Placement operator delete sets state = Aborted"]
+    end
+
+    subgraph STW["2. Brief Stop-the-World Snapshot & Fork"]
+        J["Collector::collect() / collect_async()"] --> K["Suspend peers & snapshot stacks/registers (Mach on macOS, SIGRTMIN+1 + futex on Linux)"]
+        K --> L["Drain intake_stack_ into splice_adopted_locked()"]
+        L -->|"state == Aborted"| M["Skip ~T() & deallocate directly"]
+        L -->|"state == Active"| N["Splice into tracked list (track_head_)"]
+        N --> O["Fork child (fork on macOS / raw SYS_clone on Linux)"]
+        O --> P["Resume mutator threads immediately"]
+    end
+
+    subgraph Child["3. Concurrent Tracing (Forked Child Process)"]
+        Q["Single mmap scratch buffer & iterative heapsort"] --> R["Conservative root scan (stacks, registers, globals, GcRoot)"]
+        R --> S["Precise reflection BFS (GC_MANAGED, GC_PTR, vector, optional, atomic)"]
+        S --> T{"Reachable?"}
+        T -->|"Yes"| U["Keep state = Active"]
+        T -->|"No"| V["Stream AllocHeader* batches over pipe & _exit(0)"]
+    end
+
+    subgraph Reclaim["4. Main-Process Delete Dispatch & Reclamation"]
+        W["Parent reads pipe & CAS Active -> PendingDelete"] --> X["Push onto pending_deletes_ TreiberStack"]
+        X --> Y["process_deletes() unlinks under track_mutex_ & releases lock"]
+        Y --> Z["Run ~T() on main process (re-entrant safe)"]
+        Z --> AA["allocator_.deallocate(hdr) (TLAB push / large munmap)"]
+        AA --> AB["flush_thread_cache() back to central batch TreiberStack"]
+    end
+
+    H -.->|"Tracked until next cycle"| J
+    I -.->|"Reclaimed on drain"| L
+    O -->|"Copy-on-write snapshot"| Q
+    V --> W
+    M --> AA
+    U -.->|"Survives to next cycle"| J
+```
 
 ## Build & Test (Native)
 
