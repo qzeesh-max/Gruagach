@@ -1,0 +1,191 @@
+{
+  "os": "Linux",
+  "arch": "x86_64",
+  "gcda_count": 12,
+  "totals": {
+    "lines_hit": 1096,
+    "lines_total": 1146,
+    "line_pct": 95.64,
+    "branches_hit": 477,
+    "branches_total": 626,
+    "branch_pct": 76.2,
+    "funcs_hit": 372,
+    "funcs_total": 418,
+    "func_pct": 89.0
+  },
+  "files": [
+    {
+      "file": "include/gruagach/allocator.hpp",
+      "lines_hit": 0,
+      "lines_total": 0,
+      "line_pct": 100.0,
+      "branches_hit": 0,
+      "branches_total": 0,
+      "branch_pct": 100.0,
+      "funcs_hit": 0,
+      "funcs_total": 0,
+      "func_pct": 100.0,
+      "uncovered_lines": []
+    },
+    {
+      "file": "include/gruagach/annotations.hpp",
+      "lines_hit": 26,
+      "lines_total": 26,
+      "line_pct": 100.0,
+      "branches_hit": 3,
+      "branches_total": 8,
+      "branch_pct": 37.5,
+      "funcs_hit": 56,
+      "funcs_total": 56,
+      "func_pct": 100.0,
+      "uncovered_lines": []
+    },
+    {
+      "file": "include/gruagach/collector.hpp",
+      "lines_hit": 25,
+      "lines_total": 25,
+      "line_pct": 100.0,
+      "branches_hit": 1,
+      "branches_total": 2,
+      "branch_pct": 50.0,
+      "funcs_hit": 19,
+      "funcs_total": 19,
+      "func_pct": 100.0,
+      "uncovered_lines": []
+    },
+    {
+      "file": "include/gruagach/new_operator.hpp",
+      "lines_hit": 43,
+      "lines_total": 47,
+      "line_pct": 91.49,
+      "branches_hit": 5,
+      "branches_total": 10,
+      "branch_pct": 50.0,
+      "funcs_hit": 57,
+      "funcs_total": 85,
+      "func_pct": 67.06,
+      "uncovered_lines": [
+        37,
+        47,
+        66,
+        75
+      ]
+    },
+    {
+      "file": "include/gruagach/reflection.hpp",
+      "lines_hit": 45,
+      "lines_total": 46,
+      "line_pct": 97.83,
+      "branches_hit": 19,
+      "branches_total": 24,
+      "branch_pct": 79.17,
+      "funcs_hit": 126,
+      "funcs_total": 144,
+      "func_pct": 87.5,
+      "uncovered_lines": [
+        219
+      ]
+    },
+    {
+      "file": "include/gruagach/treiber_stack.hpp",
+      "lines_hit": 77,
+      "lines_total": 79,
+      "line_pct": 97.47,
+      "branches_hit": 19,
+      "branches_total": 24,
+      "branch_pct": 79.17,
+      "funcs_hit": 35,
+      "funcs_total": 35,
+      "func_pct": 100.0,
+      "uncovered_lines": [
+        155,
+        167
+      ]
+    },
+    {
+      "file": "src/allocator.cpp",
+      "lines_hit": 350,
+      "lines_total": 366,
+      "line_pct": 95.63,
+      "branches_hit": 163,
+      "branches_total": 214,
+      "branch_pct": 76.17,
+      "funcs_hit": 35,
+      "funcs_total": 35,
+      "func_pct": 100.0,
+      "uncovered_lines": [
+        108,
+        114,
+        117,
+        121,
+        271,
+        303,
+        310,
+        341,
+        426,
+        427,
+        482,
+        483,
+        484,
+        485,
+        500,
+        586
+      ]
+    },
+    {
+      "file": "src/collector.cpp",
+      "lines_hit": 405,
+      "lines_total": 423,
+      "line_pct": 95.74,
+      "branches_hit": 222,
+      "branches_total": 270,
+      "branch_pct": 82.22,
+      "funcs_hit": 39,
+      "funcs_total": 39,
+      "func_pct": 100.0,
+      "uncovered_lines": [
+        240,
+        249,
+        255,
+        264,
+        320,
+        333,
+        334,
+        426,
+        860,
+        869,
+        870,
+        911,
+        956,
+        957,
+        974,
+        1070,
+        1102,
+        1103
+      ]
+    },
+    {
+      "file": "src/thread_snapshot.cpp",
+      "lines_hit": 125,
+      "lines_total": 134,
+      "line_pct": 93.28,
+      "branches_hit": 45,
+      "branches_total": 74,
+      "branch_pct": 60.81,
+      "funcs_hit": 5,
+      "funcs_total": 5,
+      "func_pct": 100.0,
+      "uncovered_lines": [
+        445,
+        448,
+        459,
+        462,
+        463,
+        473,
+        865,
+        870,
+        874
+      ]
+    }
+  ]
+}

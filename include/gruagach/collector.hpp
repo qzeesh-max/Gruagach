@@ -10,11 +10,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <sys/types.h>
 #include <thread>
 #include <type_traits>
 
 namespace gruagach {
+
+std::int64_t current_process_id() noexcept;
 
 struct CollectorConfig {
     bool scan_globals = true;
@@ -27,7 +28,7 @@ struct CollectionStats {
     std::size_t bytes_reclaimed = 0;
     std::uint64_t stw_pause_us = 0;
     std::uint64_t total_time_us = 0;
-    pid_t child_pid = -1;
+    std::int64_t child_pid = -1;
 };
 
 class Collector {
@@ -96,7 +97,7 @@ private:
     ~Collector() noexcept;
 
     struct ForkCycle {
-        pid_t pid = -1;
+        std::int64_t pid = -1;
         int read_fd = -1;
         std::uint64_t start_us = 0;
         std::uint64_t stw_pause_us = 0;
@@ -108,9 +109,11 @@ private:
     void unlink_locked(AllocHeader* hdr) noexcept;
     CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
 
+#if !defined(_WIN32)
     [[gnu::noinline]] void run_child_collector(int write_fd,
                                                AllocHeader* const* adopted_shards,
                                                std::size_t shard_count) const noexcept;
+#endif
 
     struct alignas(64) IntakeShard {
         TreiberStack<AllocHeader, &AllocHeader::intake_next> stack{};

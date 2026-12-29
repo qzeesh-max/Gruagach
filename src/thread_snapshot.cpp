@@ -21,6 +21,15 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 namespace gruagach {
@@ -428,6 +437,62 @@ int linux_phdr_callback(struct dl_phdr_info* info, std::size_t, void* raw_ctx) n
     return 1;
 }
 
+#elif defined(_WIN32)
+
+bool query_win32_stack_hi(std::uintptr_t sp, std::uintptr_t& out_hi) noexcept {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(sp), &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+    PVOID alloc_base = mbi.AllocationBase;
+    std::uintptr_t hi =
+        reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + static_cast<std::uintptr_t>(mbi.RegionSize);
+    for (int guard = 0; guard < 64; ++guard) {
+        MEMORY_BASIC_INFORMATION next{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(hi), &next, sizeof(next)) == 0) {
+            break;
+        }
+        if (next.AllocationBase != alloc_base || next.State != MEM_COMMIT ||
+            (next.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            break;
+        }
+        hi = reinterpret_cast<std::uintptr_t>(next.BaseAddress) +
+             static_cast<std::uintptr_t>(next.RegionSize);
+    }
+    out_hi = hi;
+    return hi > sp;
+}
+
+[[gnu::noinline]] void capture_self_snapshot_win32(ThreadSnapshot& snap,
+                                                   std::uintptr_t self_sp_floor) noexcept {
+    volatile std::uintptr_t floor_copy = self_sp_floor;
+    std::jmp_buf jb;
+    if (setjmp(jb) != 0) {
+        return;
+    }
+    asm volatile("" : : "r"(&jb) : "memory");
+
+    const std::uintptr_t saved_floor = floor_copy;
+    snap.sp = (saved_floor != 0) ? saved_floor : reinterpret_cast<std::uintptr_t>(&jb);
+    snap.is_self = true;
+
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    if (tib != nullptr) {
+        snap.stack_hi = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+        snap.stack_lo = snap.sp;
+    }
+
+    constexpr std::size_t kWordBytes = sizeof(std::uint64_t);
+    const std::size_t words = sizeof(jb) / kWordBytes;
+    const std::size_t copy_words = words < kMaxSnapshotRegs ? words : kMaxSnapshotRegs;
+    std::memcpy(snap.regs, jb, copy_words * kWordBytes);
+    snap.reg_count = copy_words;
+    snap.valid = (snap.stack_hi > snap.stack_lo);
+}
+
 #endif
 
 }  // namespace
@@ -629,6 +694,93 @@ void prepare_and_suspend(SnapshotSession& session,
 
     // Populate [stack_lo, stack_hi) for all captured snapshots in one lock-free pass.
     resolve_all_stack_vmas(session.snapshots, session.count);
+#elif defined(_WIN32)
+    session.self_tid = static_cast<std::uint32_t>(GetCurrentThreadId());
+    session.handle_count = 0;
+    const DWORD self_pid = GetCurrentProcessId();
+
+    // Enumerate peer TIDs BEFORE suspending any thread so we never deadlock on
+    // locks held inside CreateToolhelp32Snapshot / kernel heap paths.
+    DWORD peer_tids[kMaxSnapshotThreads]{};
+    std::size_t peer_count = 0;
+    HANDLE snap_h = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap_h != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap_h, &te)) {
+            do {
+                if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
+                    te.th32OwnerProcessID == self_pid &&
+                    te.th32ThreadID != session.self_tid &&
+                    peer_count < kMaxSnapshotThreads) {
+                    peer_tids[peer_count++] = te.th32ThreadID;
+                }
+                te.dwSize = sizeof(te);
+            } while (Thread32Next(snap_h, &te));
+        }
+        CloseHandle(snap_h);
+    }
+
+    // Suspend peers and capture integer/control registers + stack ranges.
+    for (std::size_t i = 0; i < peer_count && session.count < kMaxSnapshotThreads; ++i) {
+        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                               FALSE, peer_tids[i]);
+        if (th == nullptr) {
+            continue;
+        }
+        const DWORD prev_suspend = SuspendThread(th);
+        if (prev_suspend == static_cast<DWORD>(-1)) {
+            CloseHandle(th);
+            continue;
+        }
+        session.thread_handles[session.handle_count++] = th;
+
+        alignas(16) CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+        if (GetThreadContext(th, &ctx)) {
+            ThreadSnapshot& snap = session.snapshots[session.count];
+            snap = ThreadSnapshot{};
+            snap.sp = static_cast<std::uintptr_t>(ctx.Rsp);
+            snap.is_self = false;
+            std::size_t r = 0;
+            snap.regs[r++] = ctx.Rax;
+            snap.regs[r++] = ctx.Rcx;
+            snap.regs[r++] = ctx.Rdx;
+            snap.regs[r++] = ctx.Rbx;
+            snap.regs[r++] = ctx.Rsp;
+            snap.regs[r++] = ctx.Rbp;
+            snap.regs[r++] = ctx.Rsi;
+            snap.regs[r++] = ctx.Rdi;
+            snap.regs[r++] = ctx.R8;
+            snap.regs[r++] = ctx.R9;
+            snap.regs[r++] = ctx.R10;
+            snap.regs[r++] = ctx.R11;
+            snap.regs[r++] = ctx.R12;
+            snap.regs[r++] = ctx.R13;
+            snap.regs[r++] = ctx.R14;
+            snap.regs[r++] = ctx.R15;
+            snap.regs[r++] = ctx.Rip;
+            snap.reg_count = r;
+
+            std::uintptr_t hi = 0;
+            if (query_win32_stack_hi(snap.sp, hi)) {
+                snap.stack_lo = snap.sp;
+                snap.stack_hi = hi;
+                snap.valid = true;
+                ++session.count;
+            }
+        }
+    }
+
+    // Capture calling thread's own registers and stack floor.
+    if (session.count < kMaxSnapshotThreads) {
+        ThreadSnapshot& self_snap = session.snapshots[session.count];
+        self_snap = ThreadSnapshot{};
+        capture_self_snapshot_win32(self_snap, self_sp_floor);
+        if (self_snap.valid) {
+            ++session.count;
+        }
+    }
 #else
     (void)session;
     (void)self_sp_floor;
@@ -673,6 +825,21 @@ void resume_and_cleanup(SnapshotSession& session) noexcept {
     session.expected_acks = 0;
     session.tid_count = 0;
     g_linux_session.store(nullptr, std::memory_order_release);
+#elif defined(_WIN32)
+    for (std::size_t i = 0; i < session.handle_count; ++i) {
+        HANDLE th = static_cast<HANDLE>(session.thread_handles[i]);
+        if (th != nullptr) {
+            ResumeThread(th);
+        }
+    }
+    for (std::size_t i = 0; i < session.handle_count; ++i) {
+        HANDLE th = static_cast<HANDLE>(session.thread_handles[i]);
+        if (th != nullptr) {
+            CloseHandle(th);
+            session.thread_handles[i] = nullptr;
+        }
+    }
+    session.handle_count = 0;
 #else
     (void)session;
 #endif
@@ -694,6 +861,28 @@ std::size_t discover_global_ranges(MemoryRange* out, std::size_t max_ranges) noe
     PhdrCallbackCtx ctx{out, max_ranges, 0};
     dl_iterate_phdr(&linux_phdr_callback, &ctx);
     count = ctx.count;
+#elif defined(_WIN32)
+    HMODULE mod = GetModuleHandleW(nullptr);
+    if (mod == nullptr) {
+        return 0;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return 0;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return 0;
+    }
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && count < max_ranges; ++i) {
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0 && sec[i].Misc.VirtualSize > 0) {
+            const std::uintptr_t start = base + sec[i].VirtualAddress;
+            const std::uintptr_t end = start + sec[i].Misc.VirtualSize;
+            out[count++] = MemoryRange{start, end};
+        }
+    }
 #else
     (void)out;
     (void)max_ranges;

@@ -7,10 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #define CHECK(expr)                                                                         \
@@ -23,7 +23,7 @@
 
 namespace {
 
-pid_t g_main_pid = 0;
+std::int64_t g_main_pid = 0;
 std::atomic<int> g_destroyed{0};
 std::atomic<int> g_wrong_pid{0};
 std::atomic<int> g_corruptions{0};
@@ -40,7 +40,7 @@ struct Node {
     explicit Node(int i = 0) : id(i) {}
     ~Node() {
         canary = kDead;
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed.fetch_add(1, std::memory_order_relaxed);
@@ -315,7 +315,7 @@ void test_six_thread_chaos(gruagach::Collector& gc) {
                     });
                     ephemeral.join();
                 }
-                usleep(200);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
         });
     }
@@ -364,7 +364,7 @@ void test_allocator_slot_overflow_fallback() {
 }  // namespace
 
 int main() {
-    g_main_pid = getpid();
+    g_main_pid = gruagach::current_process_id();
     auto& gc = gruagach::Collector::instance();
 
     // 1. Misleading .get() method trap

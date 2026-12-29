@@ -1,11 +1,11 @@
 #include "gruagach/gruagach.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #define CHECK(expr)                                                                         \
@@ -21,7 +21,7 @@ namespace {
 constexpr std::uint64_t kLiveCanary = 0x51A7E2B3C4D5E6F7ULL;
 constexpr std::uint64_t kDeadCanary = 0xDEADDEADDEADDEADULL;
 
-pid_t g_main_pid = 0;
+std::int64_t g_main_pid = 0;
 std::atomic<std::size_t> g_destroyed{0};
 std::atomic<std::size_t> g_wrong_pid{0};
 std::atomic<std::size_t> g_corruptions{0};
@@ -35,7 +35,7 @@ struct MtNode {
     MtNode(int w, int s) : worker_id(w), seq(s) {}
     ~MtNode() {
         canary = kDeadCanary;
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed.fetch_add(1, std::memory_order_relaxed);
@@ -45,7 +45,7 @@ struct MtNode {
 }  // namespace
 
 int main() {
-    g_main_pid = getpid();
+    g_main_pid = gruagach::current_process_id();
     auto& gc = gruagach::Collector::instance();
 
     constexpr int kWorkers = 4;
@@ -90,7 +90,7 @@ int main() {
                     g_corruptions.fetch_add(1, std::memory_order_relaxed);
                 }
                 ++iter;
-                usleep(200);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
 
             // Final check before thread exit.
@@ -103,7 +103,7 @@ int main() {
     // Run alternating synchronous and async fork-based collections while workers churn.
     std::size_t total_collected = 0;
     for (int c = 0; c < kCycles; ++c) {
-        usleep(2000);
+        std::this_thread::sleep_for(std::chrono::microseconds(2000));
         if ((c % 2) == 0) {
             auto stats = gc.collect();
             total_collected += stats.collected_objects;

@@ -4,12 +4,21 @@
 #include <cassert>
 #include <cstring>
 #include <new>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
-
 #if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
 #define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 
 namespace gruagach {
@@ -49,6 +58,81 @@ std::array<std::atomic<SlabAllocator*>, kMaxAllocatorSlots> g_alloc_slots{};
 std::array<std::atomic<std::uint64_t>, kMaxAllocatorSlots> g_alloc_gens{};
 std::atomic<std::uint32_t> g_next_shard{0};
 
+void* vm_alloc(std::size_t bytes) noexcept {
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    void* mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return mem == MAP_FAILED ? nullptr : mem;
+#endif
+}
+
+void vm_free(void* ptr, std::size_t bytes) noexcept {
+#if defined(_WIN32)
+    (void)bytes;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    munmap(ptr, bytes);
+#endif
+}
+
+#if defined(_WIN32)
+INIT_ONCE g_tlab_key_once = INIT_ONCE_STATIC_INIT;
+DWORD g_tlab_tls_idx = TLS_OUT_OF_INDEXES;
+DWORD g_tlab_fls_idx = FLS_OUT_OF_INDEXES;
+std::atomic<bool> g_tlab_key_ready{false};
+
+void tlab_thread_exit(void* ptr) noexcept {
+    if (g_tlab_key_ready.load(std::memory_order_acquire)) {
+        TlsSetValue(g_tlab_tls_idx, nullptr);
+    }
+    auto* tlab = static_cast<ThreadSlabCache*>(ptr);
+    if (tlab != nullptr) {
+        tlab->flush_to_owner();
+        delete tlab;
+    }
+}
+
+VOID WINAPI win_tlab_fls_exit(PVOID ptr) {
+    tlab_thread_exit(ptr);
+}
+
+BOOL CALLBACK init_tlab_key_cb(PINIT_ONCE, PVOID, PVOID*) {
+    g_tlab_tls_idx = TlsAlloc();
+    g_tlab_fls_idx = FlsAlloc(&win_tlab_fls_exit);
+    if (g_tlab_tls_idx != TLS_OUT_OF_INDEXES && g_tlab_fls_idx != FLS_OUT_OF_INDEXES) {
+        g_tlab_key_ready.store(true, std::memory_order_release);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+[[gnu::noinline]] ThreadSlabCache* create_tlab_slow() noexcept {
+    InitOnceExecuteOnce(&g_tlab_key_once, &init_tlab_key_cb, nullptr, nullptr);
+    if (!g_tlab_key_ready.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    if (auto* existing = static_cast<ThreadSlabCache*>(TlsGetValue(g_tlab_tls_idx))) {
+        return existing;
+    }
+    auto* tlab = new (std::nothrow) ThreadSlabCache{};
+    if (tlab == nullptr) {
+        return nullptr;
+    }
+    tlab->shard_idx = g_next_shard.fetch_add(1, std::memory_order_relaxed);
+    TlsSetValue(g_tlab_tls_idx, tlab);
+    FlsSetValue(g_tlab_fls_idx, tlab);
+    return tlab;
+}
+
+inline ThreadSlabCache* get_tlab_if_exists() noexcept {
+    if (!g_tlab_key_ready.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    return static_cast<ThreadSlabCache*>(TlsGetValue(g_tlab_tls_idx));
+}
+#else
 pthread_once_t g_tlab_key_once = PTHREAD_ONCE_INIT;
 pthread_key_t g_tlab_key{};
 std::atomic<bool> g_tlab_key_ready{false};
@@ -109,6 +193,7 @@ inline ThreadSlabCache* get_tlab_if_exists() noexcept {
     return static_cast<ThreadSlabCache*>(pthread_getspecific(g_tlab_key));
 #endif
 }
+#endif
 
 inline ThreadSlabCache* get_tlab() noexcept {
     if (auto* tlab = get_tlab_if_exists(); tlab != nullptr) {
@@ -145,8 +230,14 @@ void unregister_allocator(std::uint32_t slot_idx, SlabAllocator* self) noexcept 
 
 std::size_t get_page_size() noexcept {
     static const std::size_t kPageSize = []() noexcept {
+#if defined(_WIN32)
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize > 0 ? static_cast<std::size_t>(info.dwPageSize) : std::size_t{4096};
+#else
         const long ps = sysconf(_SC_PAGESIZE);
         return ps > 0 ? static_cast<std::size_t>(ps) : std::size_t{4096};
+#endif
     }();
     return kPageSize;
 }
@@ -195,7 +286,7 @@ SlabAllocator::~SlabAllocator() noexcept {
     while (chunk != nullptr) {
         SlabChunk* next = chunk->next;
         const std::size_t size = chunk->size;
-        munmap(chunk, size);
+        vm_free(chunk, size);
         chunk = next;
     }
 }
@@ -330,9 +421,8 @@ AllocHeader* SlabAllocator::refill_class_batch(std::uint8_t size_class,
     const std::size_t batch_cap = kTlabBatchSizes[size_class];
     const std::size_t slab_bytes = round_up_page(std::max(kSlabSize, slot_size * 4));
 
-    void* mem = mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
+    void* mem = vm_alloc(slab_bytes);
+    if (mem == nullptr) {
         out_count = 0;
         return nullptr;
     }
@@ -489,11 +579,7 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
         }
     } else {
         block_size = round_up_page(required);
-        void* mem = mmap(nullptr, block_size, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem != MAP_FAILED) {
-            block = mem;
-        }
+        block = vm_alloc(block_size);
     }
 
     if (block == nullptr) {
@@ -582,7 +668,7 @@ void SlabAllocator::deallocate(AllocHeader* hdr) noexcept {
         }
         push_small_slot_slow(tlab, size_class, hdr);
     } else {
-        munmap(hdr, block_size);
+        vm_free(hdr, block_size);
     }
 }
 

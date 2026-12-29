@@ -5,7 +5,7 @@
 <h1 align="center">Gruagach</h1>
 
 <p align="center">
-  A <strong>C++26 reflection-powered</strong>, <strong>fork-based</strong>, <strong>conservative-root / precise-heap</strong> garbage collector for <strong>macOS</strong> and <strong>Linux</strong> (ARM64 &amp; x86_64) built with GCC 16 (<code>-std=c++26 -freflection</code>).
+  A <strong>C++26 reflection-powered</strong>, <strong>fork-based</strong>, <strong>conservative-root / precise-heap</strong> garbage collector for <strong>macOS</strong>, <strong>Linux</strong> (ARM64 &amp; x86_64), and <strong>Windows</strong> (<code>x86_64-w64-mingw32</code> / Wine) built with GCC 16 (<code>-std=c++26 -freflection</code>).
 </p>
 
 ## Design Overview
@@ -24,6 +24,7 @@
 - **Quick Thread Snapshots & Forked Tracing (`include/gruagach/thread_snapshot.hpp`, `src/collector.cpp`)**:
   - **macOS**: resolves `libpthread` stack bounds *before* calling `thread_suspend`, snapshots thread register states via `thread_get_state` (and `setjmp` for the calling thread with `self_sp_floor` above `run_child_collector`), detaches `intake_stack_`, calls `fork()`, and immediately calls `thread_resume()`.
   - **Linux**: installs an async-signal-safe `SIGRTMIN + 1` handler that records `ucontext_t` registers and parks peer threads on a private futex, enumerates TIDs lock-free via `SYS_getdents64` on `/proc/self/task` (two-pass to catch mid-spawn threads), resolves stack VMAs via `/proc/self/maps`, discovers writable `PT_LOAD` segments via `dl_iterate_phdr`, forks using raw `SYS_clone` (bypassing glibc `pthread_atfork`/`malloc` locks), and immediately wakes all peers via `FUTEX_WAKE_PRIVATE`.
+  - **Windows (`x86_64-w64-mingw32`)**: uses `VirtualAlloc`/`VirtualFree`, `TlsAlloc`/`TlsGetValue` + `FlsAlloc` thread-exit cleanup, `CreateToolhelp32Snapshot` + `SuspendThread` + `GetThreadContext`, PE writable-section global discovery, and a `VirtualAlloc`-backed point-in-time snapshot tracer (with async `reaper_thread_`, since Win32/Wine lacks `fork()` and `RtlCloneUserProcess` is a stub in Wine).
   - The forked child performs strictly async-signal-safe, malloc-free tracing (single `mmap` scratch buffer + iterative heapsort + conservative root scan + precise reflection-driven heap graph trace) and streams unreachable `AllocHeader*` pointers over a pipe back to the parent.
   - The main process drains `pending_deletes_`, executes destructors on the main process, returns memory to the slab allocator, and flushes its TLAB back to central batch lists.
 
@@ -111,6 +112,27 @@ docker run --rm gruagach-linux
 ./scripts/docker-shell.sh
 ```
 
+## Build & Test on Windows (MinGW-w64 + Wine under Colima)
+
+[Dockerfile.windows](Dockerfile.windows) cross-compiles with Fedora Rawhide's **GCC 16.2.1** (`x86_64-w64-mingw32-g++`, `Thread model: posix`) and runs the resulting `.exe` binaries under **Wine 11**. On Apple Silicon, enable Rosetta in Colima so Wine's preloader runs natively without `qemu-x86_64` OOM issues:
+
+```bash
+colima stop && colima start --vm-type vz --vz-rosetta --cpu 6 --memory 4
+
+# Cross-compile and run Debug + Release tests and demo under Wine
+./scripts/docker-windows-test.sh
+
+# Windows/Wine coverage report (x86_64-w64-mingw32-gcov)
+./scripts/docker-windows-coverage.sh --min-line-cov 85 --json-out benchmarks/results/coverage-windows.json
+
+# Windows/Wine Release benchmark suite
+./scripts/docker-windows-bench.sh
+
+# Build and run the standalone gruagach-windows image
+./scripts/docker-windows-build.sh
+docker run --rm --platform linux/amd64 gruagach-windows
+```
+
 ## Code Coverage
 
 Coverage uses GCC `gcov` JSON v2 output and instruments forked child collector tracing cleanly via `__gcov_reset()` / `__gcov_dump()` under `-DGRUAGACH_COVERAGE=1` (off by default in production builds).
@@ -126,6 +148,7 @@ Coverage uses GCC `gcov` JSON v2 output and instruments forked child collector t
 Latest unit-test coverage across 9 test suites (including deducing-`this` CRTP hierarchies and adversarial stress tests):
 - **macOS (`Darwin arm64`)**: **92.0%** line coverage (`1045/1136`), **72.2%** branch, **86.8%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.8%, `new_operator.hpp`: 91.5%).
 - **Linux (`Linux aarch64`)**: **92.1%** line coverage (`1153/1252`), **72.0%** branch, **87.4%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.5%, `new_operator.hpp`: 91.5%).
+- **Windows (`x86_64-w64-mingw32`, Wine 11)**: **95.6%** line coverage (`1096/1146`), **76.2%** branch, **89.0%** function (`collector.cpp`: 95.7%, `allocator.cpp`: 95.6%, `thread_snapshot.cpp`: 93.3%).
 
 ## Performance & Comparative Benchmarks
 

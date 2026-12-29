@@ -2,7 +2,6 @@
 
 #include <cstdio>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 struct Node {
@@ -14,7 +13,8 @@ struct Node {
 
     explicit Node(std::string lbl) : label(std::move(lbl)) {}
     ~Node() {
-        std::printf("  [~Node] destroying '%s' on pid=%d\n", label.c_str(), getpid());
+        std::printf("  [~Node] destroying '%s' on pid=%lld\n",
+                    label.c_str(), static_cast<long long>(gruagach::current_process_id()));
     }
 };
 
@@ -44,8 +44,8 @@ struct Node {
     if (gc.collect_async()) {
         gc.wait_for_collection();
         const auto st = gc.last_stats();
-        std::printf("Fork child pid=%d finished: stw_pause=%llu us, total=%llu us, queued_deletes=%zu\n",
-                    st.child_pid,
+        std::printf("Fork child pid=%lld finished: stw_pause=%llu us, total=%llu us, queued_deletes=%zu\n",
+                    static_cast<long long>(st.child_pid),
                     static_cast<unsigned long long>(st.stw_pause_us),
                     static_cast<unsigned long long>(st.total_time_us),
                     gc.pending_delete_count());
@@ -58,7 +58,8 @@ struct Node {
 }
 
 int main() {
-    std::printf("Gruagach C++26 Reflection GC Demo (main pid=%d)\n", getpid());
+    std::printf("Gruagach C++26 Reflection GC Demo (main pid=%lld)\n",
+                static_cast<long long>(gruagach::current_process_id()));
 
     // 1. Inspect the compile-time reflected layout descriptor of Node.
     const auto& desc = gruagach::descriptor_of<Node>();

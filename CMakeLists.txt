@@ -29,6 +29,13 @@ target_include_directories(gruagach PUBLIC
 target_compile_options(gruagach PUBLIC ${GRUAGACH_COMPILE_OPTIONS})
 target_link_options(gruagach PUBLIC -pthread)
 
+if(WIN32)
+    target_link_options(gruagach PUBLIC -static-libgcc -static-libstdc++)
+    if(NOT GRUAGACH_ENABLE_COVERAGE)
+        target_link_options(gruagach PUBLIC -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic)
+    endif()
+endif()
+
 if(GRUAGACH_ENABLE_COVERAGE)
     target_compile_options(gruagach PUBLIC -O0 -g --coverage -DGRUAGACH_COVERAGE=1)
     target_link_options(gruagach PUBLIC --coverage)

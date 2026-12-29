@@ -72,7 +72,8 @@ def main() -> int:
                 continue
             data = json.loads(raw_line)
             for fobj in data.get("files", []):
-                fpath = Path(fobj["file"])
+                raw_path = fobj["file"].replace("\\", "/")
+                fpath = Path(raw_path)
                 if not fpath.is_absolute():
                     fpath = (build_dir / fpath).resolve()
                 else:

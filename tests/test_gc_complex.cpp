@@ -6,10 +6,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #define CHECK(expr)                                                                         \
@@ -22,7 +22,7 @@
 
 namespace {
 
-pid_t g_main_pid = 0;
+std::int64_t g_main_pid = 0;
 std::atomic<int> g_destroyed{0};
 std::atomic<int> g_wrong_pid{0};
 
@@ -31,7 +31,7 @@ struct ChainNode {
     GC_PTR(ChainNode) next;
     explicit ChainNode(int i) : id(i) {}
     ~ChainNode() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed.fetch_add(1, std::memory_order_relaxed);
@@ -49,7 +49,7 @@ struct DagNode {
     std::array<GC_PTR(DagNode), 2> arr{};
     explicit DagNode(int i) : id(i) {}
     ~DagNode() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed.fetch_add(1, std::memory_order_relaxed);
@@ -328,7 +328,7 @@ void test_async_overlap_and_thread_churn(gruagach::Collector& gc) {
                 (void)n;
             });
             short_lived.join();
-            usleep(500);
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
         }
     });
 
@@ -353,7 +353,7 @@ void test_async_overlap_and_thread_churn(gruagach::Collector& gc) {
 }  // namespace
 
 int main() {
-    g_main_pid = getpid();
+    g_main_pid = gruagach::current_process_id();
     auto& gc = gruagach::Collector::instance();
 
     // 0. Empty heap collect exercises zero-object fast path in forked child.

@@ -49,6 +49,10 @@ struct SnapshotSession {
     pid_t tids[kMaxSnapshotThreads]{};
     std::size_t tid_count = 0;
     std::size_t expected_acks = 0;
+#elif defined(_WIN32)
+    std::uint32_t self_tid = 0;
+    void* thread_handles[kMaxSnapshotThreads]{};
+    std::size_t handle_count = 0;
 #endif
 };
 

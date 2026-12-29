@@ -15,6 +15,16 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -46,7 +56,13 @@ double percentile(std::vector<T> vals, double p) {
 }
 
 std::string detect_os() {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr) {
+        return "Windows (Wine)";
+    }
+    return "Windows";
+#elif defined(__APPLE__)
     return "macOS";
 #elif defined(__linux__)
     return "Linux";

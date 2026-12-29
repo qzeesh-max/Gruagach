@@ -1,23 +1,23 @@
-# Gruagach Performance & Coverage Comparison (macOS vs Linux)
+# Gruagach Performance & Coverage Comparison (macOS vs Linux vs Windows (Wine))
 
 ## Executive Summary
 
-| Metric | macOS | Linux | Highlight |
-|--------|------:|------:|-----------|
-| Small 64B Allocation (`gruagach_gc`) | 11.0 ns (91.2M/s) | 10.4 ns (96.4M/s) | Linux **1.56×** faster than `new` (16.2 ns); platforms within 0.6 ns |
-| Async STW Pause @ 50,000 Live | 538.5 µs | 125.5 µs | **10.4×** (macOS) / **40.1×** (Linux) lower than sync `collect()` |
-| Forked STW Pause @ 100,000 Live | 603.0 µs | 132.0 µs | Sub-ms on both OSes (`SYS_clone` vs Mach `fork`: 4.6× gap) |
-| 4T `TreiberStack` Throughput | 316.5M/s (25.53×) | 314.0M/s (9.18×) | Outperforms `std::mutex` stack under contention on both OSes |
-| Peak MT TLAB Allocation | 113.4M/s (2T) | 96.7M/s (2T) | Fast TLS + exclusive stat slots + 16 sharded `intake_shards_` |
-| Cyclic 10,000-Node Reclamation | 1.56 ms (509 µs STW) | 1.15 ms (98 µs STW) | 100% reclaimed (`std::shared_ptr` leaks 100%) |
-| Unit-Test Line Coverage | 92.0% (1045/1136) | 92.1% (1153/1252) | 9/9 suites passing; ≥ 90% gate met on both platforms |
+| Metric | macOS | Linux | Windows (Wine) | Highlight |
+|--------|------:|------:|---------------:|-----------|
+| Small 64B Allocation (`gruagach_gc`) | 11.0 ns (91.2M/s) | 10.4 ns (96.4M/s) | 17.3 ns (57.9M/s) | Linux **1.56×** faster than `new`; macOS within 0.6 ns |
+| Async STW Pause @ 50,000 Live | 538.5 µs | 125.5 µs | 2556.0 µs | **10.4×** (macOS) / **40.1×** (Linux) lower than sync |
+| STW Pause @ 100,000 Live | 603.0 µs | 132.0 µs | 7294.0 µs | Sub-ms native (`SYS_clone` vs Mach `fork`: 4.6× gap) |
+| 4T `TreiberStack` Throughput | 316.5M/s (25.53×) | 314.0M/s (9.18×) | 27.5M/s (0.42×) | Beats `std::mutex` natively; Wine realistic 4T: **1.86×** |
+| Peak MT TLAB Allocation | 113.4M/s (2T) | 96.7M/s (2T) | 62.0M/s (8T) | Fast TLS + exclusive stat slots + 16 `intake_shards_` |
+| Cyclic 10,000-Node Reclamation | 1.56 ms (509 µs STW) | 1.15 ms (98 µs STW) | 2.93 ms (1676 µs STW) | 100% reclaimed (`std::shared_ptr` leaks 100%) |
+| Unit-Test Line Coverage | 92.0% (1045/1136) | 92.1% (1153/1252) | 95.6% (1096/1146) | 9/9 suites passing on all 3 platforms |
 
 ### Key Takeaways
 
 - **Allocation parity & Linux win**: With `pthread_key_t` (macOS), trivial POD `thread_local*` (Linux), exclusive per-thread stat slots, and 16 `intake_shards_`, macOS (11.0 ns) and Linux (10.4 ns) now allocate at nearly identical speed—and Linux beats `new` (16.2 ns) and `make_shared` (17.3 ns) outright.
 - **Sub-millisecond async pauses**: Offloading reflection-driven tracing to a forked child cuts foreground pauses from 5.61 ms → **538.5 µs** on macOS and 5.03 ms → **125.5 µs** on Linux at 50,000 live objects (Linux's raw `SYS_clone` + futex avoids macOS Mach `fork()` overhead).
 - **Lock-free advantage holds under realistic work**: Even with ~100 ns work between stack operations at 4 threads, `TreiberStack` stays **2.16×** faster on macOS (p99 500 ns vs 6000 ns) and **2.30×** faster on Linux (p99 41.5 ns vs 3187.5 ns).
-- **Safe cyclic reclamation & high test coverage**: Gruagach reclaims dense 10,000-node reference cycles cleanly on the main process (2,560,000 bytes) while maintaining **92.0%** (macOS) and **92.1%** (Linux) line coverage.
+- **Safe cyclic reclamation & high test coverage**: Gruagach reclaims dense 10,000-node reference cycles cleanly on the main process (2,560,000 bytes) while maintaining **92.0%** (macOS), **92.1%** (Linux), and **95.6%** (Windows/Wine) line coverage.
 
 ## Environments
 
@@ -25,6 +25,7 @@
 |----------|------|----------|------------|------------|
 | macOS | `arm64` | GCC 16.2.0 | Release | 10 |
 | Linux | `arm64` | GCC 16.2.0 | Release | 6 |
+| Windows (Wine) | `x86_64` | GCC 16.2.1 | Release | 6 |
 
 ## 1. Small Allocation Comparison (50,000 × 64B objects)
 
@@ -150,16 +151,48 @@
 
 ## 11. Unit Test Code Coverage Summary
 
-| File | macOS Line% | macOS Branch% | Linux Line% | Linux Branch% |
-|------|------------:|--------------:|------------:|--------------:|
-| `include/gruagach/allocator.hpp` | 100.0% | 100.0% | 100.0% | 100.0% |
-| `include/gruagach/annotations.hpp` | 100.0% | 37.5% | 100.0% | 37.5% |
-| `include/gruagach/collector.hpp` | 100.0% | 50.0% | 100.0% | 50.0% |
-| `include/gruagach/new_operator.hpp` | 91.5% | 50.0% | 91.5% | 50.0% |
-| `include/gruagach/reflection.hpp` | 97.8% | 79.2% | 97.8% | 79.2% |
-| `include/gruagach/treiber_stack.hpp` | 100.0% | 80.8% | 100.0% | 83.3% |
-| `src/allocator.cpp` | 95.8% | 75.9% | 95.5% | 75.7% |
-| `src/collector.cpp` | 88.9% | 73.6% | 88.9% | 74.4% |
-| `src/thread_snapshot.cpp` | 82.2% | 59.0% | 87.6% | 64.8% |
-| **TOTAL** | **92.0%** (1045/1136) | **72.2%** | **92.1%** (1153/1252) | **72.0%** |
+| File | macOS Line% | macOS Branch% | Linux Line% | Linux Branch% | Windows Line% | Windows Branch% |
+|------|------------:|--------------:|------------:|--------------:|--------------:|----------------:|
+| `include/gruagach/allocator.hpp` | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+| `include/gruagach/annotations.hpp` | 100.0% | 37.5% | 100.0% | 37.5% | 100.0% | 37.5% |
+| `include/gruagach/collector.hpp` | 100.0% | 50.0% | 100.0% | 50.0% | 100.0% | 50.0% |
+| `include/gruagach/new_operator.hpp` | 91.5% | 50.0% | 91.5% | 50.0% | 91.5% | 50.0% |
+| `include/gruagach/reflection.hpp` | 97.8% | 79.2% | 97.8% | 79.2% | 97.8% | 79.2% |
+| `include/gruagach/treiber_stack.hpp` | 100.0% | 80.8% | 100.0% | 83.3% | 97.5% | 79.2% |
+| `src/allocator.cpp` | 95.8% | 75.9% | 95.5% | 75.7% | 95.6% | 76.2% |
+| `src/collector.cpp` | 88.9% | 73.6% | 88.9% | 74.4% | 95.7% | 82.2% |
+| `src/thread_snapshot.cpp` | 82.2% | 59.0% | 87.6% | 64.8% | 93.3% | 60.8% |
+| **TOTAL** | **92.0%** (1045/1136) | **72.2%** | **92.1%** (1153/1252) | **72.0%** | **95.6%** (1096/1146) | **76.2%** |
+
+## 12. Windows (Wine under Colima Rosetta) Summary
+
+*Note: Windows binaries (`x86_64-w64-mingw32`, GCC 16.2.1) execute under Wine 11 + Rosetta 2 translation inside Colima, so absolute timings reflect double-translation overhead; the Win32 backend uses `VirtualAlloc`/`VirtualFree`, `TlsAlloc`/`FlsAlloc`, `SuspendThread` + `GetThreadContext`, and a point-in-time snapshot tracer (no `fork()`/`RtlCloneUserProcess`).*
+
+### 12a. Allocation & Free (Separated)
+
+| Benchmark | Alloc | Free / Async Collect | STW (µs) | Delete Dispatch (ms) |
+|-----------|------:|---------------------:|---------:|---------------------:|
+| Small 64B `gruagach_gc` | 17.3 ns (57,937,400/s) | 135.0 ns (6.75 ms) | 2479.6 | 0.73 |
+| Small 64B `raw_new_delete` | 21.2 ns (47,160,900/s) | 11.9 ns (0.60 ms) | - | 0.60 |
+| Small 64B `make_unique` | 20.5 ns (48,752,000/s) | 12.1 ns (0.60 ms) | - | 0.60 |
+| Small 64B `make_shared` | 20.9 ns (47,810,300/s) | 12.8 ns (0.64 ms) | - | 0.64 |
+| Large 32KB `gruagach_gc_large` | 1.90 ms (134,893/s) | 2.62 ms | 1298.8 | 0.81 |
+| Large 32KB `raw_new_delete_large` | 0.65 ms (394,940/s) | 0.09 ms | - | 0.09 |
+| Cyclic 10k nodes | 1.03 ms (9,716,280/s) | 2.93 ms (3,415,300/s) | 1676.0 | 0.24 |
+| Mixed-size 10,032 objs | 2.12 ms (4,727,620/s) | 3.59 ms (2,791,160/s) | 1866.0 | 0.48 |
+
+### 12b. Concurrency & Heap Scaling
+
+| Metric | Value |
+|--------|------:|
+| `1T` `TreiberStack` vs `MutexStack` | 217,202,000/s vs 146,220,000/s (1.49×) |
+| `4T` `TreiberStack` vs `MutexStack` | 27,473,500/s vs 65,451,500/s (0.42×) |
+| Heap scaling 1,000 live | STW p50=1279.0 µs, Total p50=1330.0 µs |
+| Heap scaling 10,000 live | STW p50=1409.0 µs, Total p50=2211.0 µs |
+| Heap scaling 50,000 live | STW p50=2532.0 µs, Total p50=6782.0 µs |
+| Heap scaling 100,000 live | STW p50=7294.0 µs, Total p50=15988.0 µs |
+| TLAB burst 1T (alloc only) | GC 55,555,600/s (1.00×) vs raw 46,612,800/s |
+| TLAB burst 2T (alloc only) | GC 60,975,600/s (1.10×) vs raw 44,896,700/s |
+| TLAB burst 4T (alloc only) | GC 61,137,200/s (1.10×) vs raw 28,985,500/s |
+| TLAB burst 8T (alloc only) | GC 61,964,300/s (1.12×) vs raw 11,893,700/s |
 

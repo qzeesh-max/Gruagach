@@ -1,0 +1,48 @@
+FROM --platform=linux/amd64 fedora:rawhide AS toolchain
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        mingw64-gcc-c++ \
+        mingw64-winpthreads \
+        mingw64-winpthreads-static \
+        wine-core.x86_64 \
+        cmake \
+        ninja-build \
+        python3 \
+    && dnf clean all
+
+ENV WINEDEBUG=-all \
+    WINEDLLOVERRIDES="mscoree,mshtml=" \
+    WINEPREFIX=/opt/wineprefix \
+    WINEPATH=/usr/x86_64-w64-mingw32/sys-root/mingw/bin
+
+# Wine 11.23's wineboot DefaultInstall writes system.reg + 790 DLLs in ~15s under
+# Rosetta, then lingers on headless winedevice/rundll32; stop once initialized.
+RUN bash -lc ' \
+        WINEARCH=win64 DISPLAY= wine wineboot --init >/dev/null 2>&1 & \
+        for _ in $(seq 1 60); do \
+            if [ -f /opt/wineprefix/system.reg ] && [ "$(wc -c < /opt/wineprefix/system.reg)" -gt 1000000 ] && [ -f /opt/wineprefix/.update-timestamp ]; then \
+                sleep 3; \
+                break; \
+            fi; \
+            sleep 1; \
+        done; \
+        wineserver -k >/dev/null 2>&1 || true; \
+        test -f /opt/wineprefix/system.reg; \
+    ' && sleep 1 && (wineserver -k >/dev/null 2>&1 || true)
+
+WORKDIR /workspace
+
+FROM toolchain AS gruagach-windows
+
+COPY . /workspace
+RUN chmod +x /workspace/scripts/*.sh \
+    && cmake -S /workspace -B /opt/gruagach-win/build-debug -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=/workspace/cmake/toolchain-mingw64.cmake \
+        -DCMAKE_BUILD_TYPE=Debug \
+    && cmake --build /opt/gruagach-win/build-debug \
+    && cmake -S /workspace -B /opt/gruagach-win/build-release -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=/workspace/cmake/toolchain-mingw64.cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /opt/gruagach-win/build-release
+
+CMD ["bash", "-lc", "set -euo pipefail; ctest --test-dir /opt/gruagach-win/build-debug --output-on-failure && wine /opt/gruagach-win/build-debug/gruagach_demo.exe && ctest --test-dir /opt/gruagach-win/build-release --output-on-failure && wine /opt/gruagach-win/build-release/gruagach_demo.exe"]

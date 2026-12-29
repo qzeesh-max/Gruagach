@@ -1,8 +1,19 @@
 #include "gruagach/collector.hpp"
 
-#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <new>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,11 +33,41 @@ void __gcov_reset(void);
 void __gcov_dump(void);
 }
 #endif
+#endif
 
 namespace gruagach {
 
+std::int64_t current_process_id() noexcept {
+#if defined(_WIN32)
+    return static_cast<std::int64_t>(GetCurrentProcessId());
+#else
+    return static_cast<std::int64_t>(getpid());
+#endif
+}
+
 namespace {
 
+std::uint64_t now_us() noexcept {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+bool is_active_header(const AllocHeader* hdr) noexcept {
+    return hdr != nullptr &&
+           hdr->magic == AllocHeader::kMagic &&
+           hdr->payload != nullptr &&
+           hdr->state.load(std::memory_order_relaxed) ==
+               static_cast<std::uint8_t>(AllocState::Active);
+}
+
+std::size_t align_up_8(std::size_t n) noexcept {
+    return (n + 7) & ~std::size_t{7};
+}
+
+inline constexpr std::size_t kNotFound = ~std::size_t{0};
+
+#if !defined(_WIN32)
 [[noreturn]] void child_exit(int code) noexcept {
 #if defined(GRUAGACH_COVERAGE)
     __gcov_dump();
@@ -42,12 +83,6 @@ pid_t fork_snapshot_process() noexcept {
 #else
     return fork();
 #endif
-}
-
-std::uint64_t now_us() noexcept {
-    using namespace std::chrono;
-    return static_cast<std::uint64_t>(
-        duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
 bool write_all(int fd, const void* buf, std::size_t bytes) noexcept {
@@ -76,14 +111,6 @@ ssize_t read_some(int fd, void* buf, std::size_t bytes) noexcept {
     }
 }
 
-bool is_active_header(const AllocHeader* hdr) noexcept {
-    return hdr != nullptr &&
-           hdr->magic == AllocHeader::kMagic &&
-           hdr->payload != nullptr &&
-           hdr->state.load(std::memory_order_relaxed) ==
-               static_cast<std::uint8_t>(AllocState::Active);
-}
-
 // ---------- Child-only async-signal-safe, malloc-free tracer helpers ----------
 
 struct TraceEntry {
@@ -91,8 +118,6 @@ struct TraceEntry {
     std::uintptr_t end;
     AllocHeader* hdr;
 };
-
-inline constexpr std::size_t kNotFound = ~std::size_t{0};
 
 void sift_down(TraceEntry* arr, std::size_t start, std::size_t end) noexcept {
     std::size_t root = start;
@@ -198,9 +223,176 @@ void scan_range_conservative(TraceContext& ctx,
     }
 }
 
-std::size_t align_up_8(std::size_t n) noexcept {
-    return (n + 7) & ~std::size_t{7};
+#endif  // !defined(_WIN32)
+
+#if defined(_WIN32)
+
+// Win32 VirtualAlloc-backed growable buffer so STW snapshotting never touches
+// the C/Win32 heap while peer threads are suspended.
+template <typename T>
+struct VmVec {
+    T* data = nullptr;
+    std::size_t size = 0;
+    std::size_t cap = 0;
+
+    bool reserve(std::size_t need) noexcept {
+        if (need <= cap) {
+            return true;
+        }
+        std::size_t new_cap = cap > 0 ? cap : 1024;
+        while (new_cap < need) {
+            new_cap *= 2;
+        }
+        const std::size_t bytes = new_cap * sizeof(T);
+        void* mem = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (mem == nullptr) {
+            return false;
+        }
+        if (data != nullptr && size > 0) {
+            std::memcpy(mem, data, size * sizeof(T));
+            VirtualFree(data, 0, MEM_RELEASE);
+        } else if (data != nullptr) {
+            VirtualFree(data, 0, MEM_RELEASE);
+        }
+        data = static_cast<T*>(mem);
+        cap = new_cap;
+        return true;
+    }
+
+    bool push(const T& val) noexcept {
+        if (size >= cap && !reserve(size + 1)) {
+            return false;
+        }
+        data[size++] = val;
+        return true;
+    }
+
+    void free_all() noexcept {
+        if (data != nullptr) {
+            VirtualFree(data, 0, MEM_RELEASE);
+            data = nullptr;
+        }
+        size = 0;
+        cap = 0;
+    }
+};
+
+struct WinTraceEntry {
+    std::uintptr_t start;
+    std::uintptr_t end;
+    AllocHeader* hdr;
+    std::size_t edge_begin;
+    std::size_t edge_count;
+};
+
+struct WinSnapshot {
+    VmVec<WinTraceEntry> entries{};
+    VmVec<std::uintptr_t> roots{};
+    VmVec<std::uintptr_t> edges{};
+    std::uintptr_t min_addr = 0;
+    std::uintptr_t max_addr = 0;
+    std::uint64_t start_us = 0;
+    std::uint64_t stw_pause_us = 0;
+
+    void release() noexcept {
+        entries.free_all();
+        roots.free_all();
+        edges.free_all();
+        VirtualFree(this, 0, MEM_RELEASE);
+    }
+};
+
+struct WinEmitCtx {
+    VmVec<std::uintptr_t>* out;
+    std::uintptr_t min_addr;
+    std::uintptr_t max_addr;
+    bool ok;
+};
+
+void win_emit_ptr(const void* ptr, void* raw_ctx) noexcept {
+    if (ptr == nullptr) {
+        return;
+    }
+    auto* ctx = static_cast<WinEmitCtx*>(raw_ctx);
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    if (addr >= ctx->min_addr && addr < ctx->max_addr) {
+        if (!ctx->out->push(addr)) {
+            ctx->ok = false;
+        }
+    }
 }
+
+void win_scan_range(WinEmitCtx& ctx, std::uintptr_t start, std::uintptr_t end) noexcept {
+    const std::uintptr_t aligned_start = align_up_8(start);
+    for (std::uintptr_t addr = aligned_start; addr + sizeof(std::uintptr_t) <= end;
+         addr += sizeof(std::uintptr_t)) {
+        std::uintptr_t word = 0;
+        std::memcpy(&word, reinterpret_cast<const void*>(addr), sizeof(word));
+        if (word >= ctx.min_addr && word < ctx.max_addr) {
+            if (!ctx.out->push(word)) {
+                ctx.ok = false;
+                return;
+            }
+        }
+    }
+}
+
+void win_sift_down(WinTraceEntry* arr, std::size_t start, std::size_t end) noexcept {
+    std::size_t root = start;
+    for (;;) {
+        const std::size_t child = 2 * root + 1;
+        if (child >= end) {
+            return;
+        }
+        std::size_t swap_idx = root;
+        if (arr[swap_idx].start < arr[child].start) {
+            swap_idx = child;
+        }
+        if (child + 1 < end && arr[swap_idx].start < arr[child + 1].start) {
+            swap_idx = child + 1;
+        }
+        if (swap_idx == root) {
+            return;
+        }
+        const WinTraceEntry tmp = arr[root];
+        arr[root] = arr[swap_idx];
+        arr[swap_idx] = tmp;
+        root = swap_idx;
+    }
+}
+
+void win_heapsort(WinTraceEntry* arr, std::size_t n) noexcept {
+    if (n < 2) {
+        return;
+    }
+    for (std::size_t i = n / 2; i > 0; --i) {
+        win_sift_down(arr, i - 1, n);
+    }
+    for (std::size_t end = n; end > 1; --end) {
+        const WinTraceEntry tmp = arr[0];
+        arr[0] = arr[end - 1];
+        arr[end - 1] = tmp;
+        win_sift_down(arr, 0, end - 1);
+    }
+}
+
+std::size_t win_find_entry(const WinTraceEntry* arr, std::size_t n, std::uintptr_t addr) noexcept {
+    std::size_t lo = 0;
+    std::size_t hi = n;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (addr < arr[mid].start) {
+            hi = mid;
+        } else if (addr >= arr[mid].end) {
+            lo = mid + 1;
+        } else {
+            return mid;
+        }
+    }
+    return kNotFound;
+}
+
+#endif
 
 }  // namespace
 
@@ -310,6 +502,7 @@ void Collector::unlink_locked(AllocHeader* hdr) noexcept {
     hdr->track_next = nullptr;
 }
 
+#if !defined(_WIN32)
 Collector::ForkCycle Collector::start_fork_cycle() noexcept {
     ForkCycle cycle{};
     cycle.start_us = now_us();
@@ -633,6 +826,144 @@ CollectionStats Collector::finish_cycle_from_pipe(const ForkCycle& cycle) noexce
     return stats;
 }
 
+#else
+
+namespace {
+
+WinSnapshot* capture_win_snapshot(AllocHeader* track_head,
+                                  AllocHeader* const* adopted_shards,
+                                  std::size_t shard_count,
+                                  const SnapshotSession& session,
+                                  const MemoryRange* global_ranges,
+                                  std::size_t global_range_count,
+                                  bool scan_globals,
+                                  const std::array<std::atomic<void**>, Collector::kMaxExplicitRoots>& explicit_roots,
+                                  std::uint64_t start_us,
+                                  std::uint64_t stw_start_us) noexcept {
+    std::size_t total = 0;
+    for (AllocHeader* h = track_head; h != nullptr; h = h->track_next) {
+        if (is_active_header(h)) {
+            ++total;
+        }
+    }
+    for (std::size_t s = 0; s < shard_count; ++s) {
+        for (AllocHeader* h = adopted_shards[s]; h != nullptr; h = h->intake_next) {
+            if (is_active_header(h)) {
+                ++total;
+            }
+        }
+    }
+
+    auto* snap = static_cast<WinSnapshot*>(
+        VirtualAlloc(nullptr, sizeof(WinSnapshot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (snap == nullptr) {
+        return nullptr;
+    }
+    new (snap) WinSnapshot{};
+    snap->start_us = start_us;
+    if (total == 0) {
+        snap->stw_pause_us = now_us() - stw_start_us;
+        return snap;
+    }
+    if (!snap->entries.reserve(total)) {
+        snap->release();
+        return nullptr;
+    }
+
+    std::uintptr_t min_addr = ~std::uintptr_t{0};
+    std::uintptr_t max_addr = 0;
+    auto record = [&](AllocHeader* h) noexcept {
+        if (!is_active_header(h)) {
+            return;
+        }
+        const auto start = reinterpret_cast<std::uintptr_t>(h->payload);
+        const std::size_t span = h->payload_size > 0 ? h->payload_size : 1;
+        const std::uintptr_t end = start + span;
+        if (start < min_addr) min_addr = start;
+        if (end > max_addr) max_addr = end;
+        snap->entries.data[snap->entries.size++] = WinTraceEntry{start, end, h, 0, 0};
+    };
+
+    for (AllocHeader* h = track_head; h != nullptr; h = h->track_next) {
+        record(h);
+    }
+    for (std::size_t s = 0; s < shard_count; ++s) {
+        for (AllocHeader* h = adopted_shards[s]; h != nullptr; h = h->intake_next) {
+            record(h);
+        }
+    }
+    snap->min_addr = min_addr;
+    snap->max_addr = max_addr;
+
+    // 1. Capture conservative roots while all peer threads are suspended.
+    WinEmitCtx root_ctx{&snap->roots, min_addr, max_addr, true};
+    for (const auto& entry : explicit_roots) {
+        void** slot = entry.load(std::memory_order_acquire);
+        if (slot != nullptr) {
+            void* val = nullptr;
+            std::memcpy(&val, slot, sizeof(val));
+            win_emit_ptr(val, &root_ctx);
+        }
+    }
+    for (std::size_t i = 0; i < session.count; ++i) {
+        const ThreadSnapshot& ts = session.snapshots[i];
+        if (!ts.valid) {
+            continue;
+        }
+        for (std::size_t r = 0; r < ts.reg_count; ++r) {
+            const auto word = static_cast<std::uintptr_t>(ts.regs[r]);
+            if (word >= min_addr && word < max_addr) {
+                (void)snap->roots.push(word);
+            }
+        }
+        if (ts.stack_hi > ts.stack_lo) {
+            win_scan_range(root_ctx, ts.stack_lo, ts.stack_hi);
+        }
+    }
+    if (scan_globals) {
+        for (std::size_t g = 0; g < global_range_count; ++g) {
+            win_scan_range(root_ctx, global_ranges[g].start, global_ranges[g].end);
+        }
+    }
+
+    // 2. Capture point-in-time outgoing heap edges (precise reflection or conservative).
+    WinEmitCtx edge_ctx{&snap->edges, min_addr, max_addr, true};
+    for (std::size_t i = 0; i < snap->entries.size; ++i) {
+        WinTraceEntry& entry = snap->entries.data[i];
+        const std::size_t begin = snap->edges.size;
+        const AllocHeader* hdr = entry.hdr;
+        const TypeDescriptor* desc = hdr->desc;
+
+        if (desc != nullptr && !desc->conservative_scan) {
+            const auto* obj_base = static_cast<const std::byte*>(hdr->payload);
+            for (std::size_t p = 0; p < desc->ptr_offset_count; ++p) {
+                const void* target = nullptr;
+                std::memcpy(&target, obj_base + desc->ptr_offsets[p], sizeof(target));
+                win_emit_ptr(target, &edge_ctx);
+            }
+            for (std::size_t d = 0; d < desc->dyn_field_count; ++d) {
+                desc->dyn_fields[d].scan(
+                    obj_base + desc->dyn_fields[d].offset, &win_emit_ptr, &edge_ctx);
+            }
+        } else {
+            win_scan_range(edge_ctx, entry.start, entry.end);
+        }
+        entry.edge_begin = begin;
+        entry.edge_count = snap->edges.size - begin;
+    }
+
+    if (!root_ctx.ok || !edge_ctx.ok) {
+        snap->release();
+        return nullptr;
+    }
+    snap->stw_pause_us = now_us() - stw_start_us;
+    return snap;
+}
+
+}  // namespace
+
+#endif  // defined(_WIN32)
+
 CollectionStats Collector::collect() {
     wait_for_collection();
 
@@ -643,11 +974,82 @@ CollectionStats Collector::collect() {
         return last_stats();
     }
 
-    const ForkCycle cycle = start_fork_cycle();
     CollectionStats stats{};
+#if defined(_WIN32)
+    const std::uint64_t start_us = now_us();
+    WinSnapshot* snap = nullptr;
+    {
+        std::lock_guard<std::mutex> track_lock(track_mutex_);
+        volatile int sp_floor_marker = 0;
+        const std::uint64_t stw_start = now_us();
+        prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
+
+        AllocHeader* adopted_shards[kNumIntakeShards]{};
+        for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+            adopted_shards[i] = intake_shards_[i].stack.take_all();
+        }
+        snap = capture_win_snapshot(track_head_, adopted_shards, kNumIntakeShards,
+                                    snapshot_session_, global_ranges_, global_range_count_,
+                                    config_.scan_globals, explicit_roots_, start_us, stw_start);
+        resume_and_cleanup(snapshot_session_);
+        for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+            splice_adopted_locked(adopted_shards[i]);
+        }
+    }
+    if (snap != nullptr) {
+        stats.child_pid = current_process_id();
+        stats.stw_pause_us = snap->stw_pause_us;
+        const std::size_t count = snap->entries.size;
+        if (count > 0) {
+            VmVec<std::uint8_t> marked{};
+            VmVec<std::uint32_t> worklist{};
+            if (marked.reserve(count) && worklist.reserve(count)) {
+                std::memset(marked.data, 0, count);
+                win_heapsort(snap->entries.data, count);
+                auto mark_addr = [&](std::uintptr_t addr) noexcept {
+                    const std::size_t idx = win_find_entry(snap->entries.data, count, addr);
+                    if (idx != kNotFound && marked.data[idx] == 0) {
+                        marked.data[idx] = 1;
+                        worklist.data[worklist.size++] = static_cast<std::uint32_t>(idx);
+                    }
+                };
+                for (std::size_t i = 0; i < snap->roots.size; ++i) {
+                    mark_addr(snap->roots.data[i]);
+                }
+                std::size_t head = 0;
+                while (head < worklist.size) {
+                    const WinTraceEntry& e = snap->entries.data[worklist.data[head++]];
+                    for (std::size_t k = 0; k < e.edge_count; ++k) {
+                        mark_addr(snap->edges.data[e.edge_begin + k]);
+                    }
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (marked.data[i] == 0) {
+                        AllocHeader* hdr = snap->entries.data[i].hdr;
+                        std::uint8_t exp = static_cast<std::uint8_t>(AllocState::Active);
+                        if (hdr->state.compare_exchange_strong(
+                                exp, static_cast<std::uint8_t>(AllocState::PendingDelete),
+                                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                            stats.collected_objects += 1;
+                            stats.bytes_reclaimed += hdr->block_size;
+                            pending_delete_count_.fetch_add(1, std::memory_order_release);
+                            pending_deletes_.push(hdr);
+                        }
+                    }
+                }
+            }
+            marked.free_all();
+            worklist.free_all();
+        }
+        stats.total_time_us = now_us() - snap->start_us;
+        snap->release();
+    }
+#else
+    const ForkCycle cycle = start_fork_cycle();
     if (cycle.valid) {
         stats = finish_cycle_from_pipe(cycle);
     }
+#endif
 
     collecting_.store(false, std::memory_order_release);
     process_deletes();
@@ -675,6 +1077,91 @@ bool Collector::collect_async() {
         return false;
     }
 
+#if defined(_WIN32)
+    const std::uint64_t start_us = now_us();
+    WinSnapshot* snap = nullptr;
+    {
+        std::lock_guard<std::mutex> track_lock(track_mutex_);
+        volatile int sp_floor_marker = 0;
+        const std::uint64_t stw_start = now_us();
+        prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
+
+        AllocHeader* adopted_shards[kNumIntakeShards]{};
+        for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+            adopted_shards[i] = intake_shards_[i].stack.take_all();
+        }
+        snap = capture_win_snapshot(track_head_, adopted_shards, kNumIntakeShards,
+                                    snapshot_session_, global_ranges_, global_range_count_,
+                                    config_.scan_globals, explicit_roots_, start_us, stw_start);
+        resume_and_cleanup(snapshot_session_);
+        for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+            splice_adopted_locked(adopted_shards[i]);
+        }
+    }
+    if (snap == nullptr) {
+        collecting_.store(false, std::memory_order_release);
+        return false;
+    }
+
+    reaper_thread_ = std::thread([this, snap]() noexcept {
+        CollectionStats stats{};
+        stats.child_pid = current_process_id();
+        stats.stw_pause_us = snap->stw_pause_us;
+        const std::size_t count = snap->entries.size;
+        if (count > 0) {
+            VmVec<std::uint8_t> marked{};
+            VmVec<std::uint32_t> worklist{};
+            if (marked.reserve(count) && worklist.reserve(count)) {
+                std::memset(marked.data, 0, count);
+                win_heapsort(snap->entries.data, count);
+                auto mark_addr = [&](std::uintptr_t addr) noexcept {
+                    const std::size_t idx = win_find_entry(snap->entries.data, count, addr);
+                    if (idx != kNotFound && marked.data[idx] == 0) {
+                        marked.data[idx] = 1;
+                        worklist.data[worklist.size++] = static_cast<std::uint32_t>(idx);
+                    }
+                };
+                for (std::size_t i = 0; i < snap->roots.size; ++i) {
+                    mark_addr(snap->roots.data[i]);
+                }
+                std::size_t head = 0;
+                while (head < worklist.size) {
+                    const WinTraceEntry& e = snap->entries.data[worklist.data[head++]];
+                    for (std::size_t k = 0; k < e.edge_count; ++k) {
+                        mark_addr(snap->edges.data[e.edge_begin + k]);
+                    }
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (marked.data[i] == 0) {
+                        AllocHeader* hdr = snap->entries.data[i].hdr;
+                        std::uint8_t exp = static_cast<std::uint8_t>(AllocState::Active);
+                        if (hdr->state.compare_exchange_strong(
+                                exp, static_cast<std::uint8_t>(AllocState::PendingDelete),
+                                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                            stats.collected_objects += 1;
+                            stats.bytes_reclaimed += hdr->block_size;
+                            pending_delete_count_.fetch_add(1, std::memory_order_release);
+                            pending_deletes_.push(hdr);
+                        }
+                    }
+                }
+            }
+            marked.free_all();
+            worklist.free_all();
+        }
+        stats.total_time_us = now_us() - snap->start_us;
+        snap->release();
+        const std::size_t allocs = allocator_.alloc_count();
+        const std::size_t pend = pending_delete_count_.load(std::memory_order_acquire);
+        stats.live_objects = allocs > pend ? allocs - pend : 0;
+        {
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            last_stats_ = stats;
+        }
+        collecting_.store(false, std::memory_order_release);
+    });
+    return true;
+#else
     const ForkCycle cycle = start_fork_cycle();
     if (!cycle.valid) {
         collecting_.store(false, std::memory_order_release);
@@ -686,6 +1173,7 @@ bool Collector::collect_async() {
         collecting_.store(false, std::memory_order_release);
     });
     return true;
+#endif
 }
 
 void Collector::wait_for_collection() {

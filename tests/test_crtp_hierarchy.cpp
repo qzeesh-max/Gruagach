@@ -9,7 +9,6 @@
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -23,7 +22,7 @@
 
 namespace {
 
-pid_t g_main_pid = 0;
+std::int64_t g_main_pid = 0;
 std::atomic<int> g_destroyed{0};
 std::atomic<int> g_wrong_pid{0};
 std::atomic<int> g_base_dtors{0};
@@ -33,7 +32,7 @@ struct LeafTarget {
     std::uint64_t canary = 0xCAFE12345678BABEULL;
     explicit LeafTarget(int i) : id(i) {}
     ~LeafTarget() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid.fetch_add(1, std::memory_order_relaxed);
         }
         canary = 0;
@@ -106,7 +105,7 @@ public:
     int tag = 0;
     explicit CrtpLeaf(int t) : tag(t) {}
     ~CrtpLeaf() override {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed.fetch_add(1, std::memory_order_relaxed);
@@ -419,7 +418,7 @@ struct AlignedCrtpLeaf final : AlignedCrtpMid {
 }  // namespace
 
 int main() {
-    g_main_pid = getpid();
+    g_main_pid = gruagach::current_process_id();
     auto& gc = gruagach::Collector::instance();
 
     // 1. 5-level CRTP hierarchy

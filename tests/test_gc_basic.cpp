@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
-#include <unistd.h>
 #include <vector>
 
 #define CHECK(expr)                                                                         \
@@ -19,7 +18,7 @@
 
 namespace {
 
-pid_t g_main_pid = 0;
+std::int64_t g_main_pid = 0;
 std::atomic<int> g_destroyed_count{0};
 std::atomic<int> g_wrong_pid_destructors{0};
 std::atomic<int> g_last_destroyed_id{0};
@@ -30,7 +29,7 @@ struct TrackedObj {
 
     explicit TrackedObj(int i) : id(i) {}
     ~TrackedObj() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid_destructors.fetch_add(1, std::memory_order_relaxed);
         }
         g_last_destroyed_id.store(id, std::memory_order_relaxed);
@@ -45,7 +44,7 @@ struct PrecisionNode {
 
     explicit PrecisionNode(int i) : id(i) {}
     ~PrecisionNode() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid_destructors.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed_count.fetch_add(1, std::memory_order_relaxed);
@@ -63,7 +62,7 @@ struct GraphNode {
 
     explicit GraphNode(int i) : id(i) {}
     ~GraphNode() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid_destructors.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed_count.fetch_add(1, std::memory_order_relaxed);
@@ -103,7 +102,7 @@ struct CrtpNode : gruagach::Collectable {
     GC_PTR(CrtpNode) child;
     explicit CrtpNode(int i) : id(i) {}
     ~CrtpNode() {
-        if (getpid() != g_main_pid) {
+        if (gruagach::current_process_id() != g_main_pid) {
             g_wrong_pid_destructors.fetch_add(1, std::memory_order_relaxed);
         }
         g_destroyed_count.fetch_add(1, std::memory_order_relaxed);
@@ -115,10 +114,7 @@ static GraphNode* g_global_root = nullptr;
 // Overwrite unused stack space below the current frame to avoid stale dead
 // stack-slot retention during deterministic unit tests.
 [[gnu::noinline]] void scrub_stack() {
-    volatile std::uintptr_t buf[256];
-    for (int i = 0; i < 256; ++i) {
-        buf[i] = 0;
-    }
+    volatile std::uintptr_t buf[512]{};
     asm volatile("" : : "r"(buf) : "memory");
 }
 
@@ -255,7 +251,7 @@ static GraphNode* g_global_root = nullptr;
 }  // namespace
 
 int main() {
-    g_main_pid = getpid();
+    g_main_pid = gruagach::current_process_id();
     auto& gc = gruagach::Collector::instance();
 
     // 1. Stack root survival & garbage collection on main process.
