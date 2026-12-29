@@ -409,8 +409,12 @@ Collector::Collector() noexcept {
 }
 
 Collector::~Collector() noexcept {
-    wait_for_collection();
-    process_deletes();
+    if (config_.drain_on_exit) {
+        (void)drain_all();
+    } else {
+        wait_for_collection();
+        (void)process_deletes();
+    }
 }
 
 void Collector::configure(const CollectorConfig& config) noexcept {
@@ -1216,6 +1220,75 @@ std::size_t Collector::process_deletes() noexcept {
     // reuse them immediately without extra slab mmaps.
     allocator_.flush_thread_cache();
     return deleted;
+}
+
+std::size_t Collector::drain_all() noexcept {
+    wait_for_collection();
+
+    bool expected = false;
+    if (!collecting_.compare_exchange_strong(expected, true,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+        return 0;
+    }
+
+    constexpr std::size_t kMaxDrainPasses = 64;
+    std::size_t total_drained = 0;
+
+    for (std::size_t pass = 0; pass < kMaxDrainPasses; ++pass) {
+        const std::size_t from_pending = process_deletes();
+        total_drained += from_pending;
+
+        AllocHeader* list = nullptr;
+        {
+            std::lock_guard<std::mutex> track_lock(track_mutex_);
+            for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+                AllocHeader* adopted = intake_shards_[i].stack.take_all();
+                splice_adopted_locked(adopted);
+            }
+            list = track_head_;
+            track_head_ = nullptr;
+        }
+
+        if (list == nullptr) {
+            if (from_pending == 0) {
+                break;
+            }
+            continue;
+        }
+
+        while (list != nullptr) {
+            AllocHeader* hdr = list;
+            list = hdr->track_next;
+            hdr->track_prev = nullptr;
+            hdr->track_next = nullptr;
+
+            std::uint8_t state = hdr->state.load(std::memory_order_acquire);
+            if (state == static_cast<std::uint8_t>(AllocState::Active)) {
+                if (hdr->state.compare_exchange_strong(
+                        state,
+                        static_cast<std::uint8_t>(AllocState::PendingDelete),
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    if (hdr->desc != nullptr && hdr->desc->destroy != nullptr &&
+                        hdr->payload != nullptr) {
+                        hdr->desc->destroy(hdr->payload);
+                    }
+                    allocator_.deallocate(hdr);
+                    ++total_drained;
+                    continue;
+                }
+            }
+            if (state == static_cast<std::uint8_t>(AllocState::Aborted)) {
+                allocator_.deallocate(hdr);
+            }
+        }
+
+        allocator_.flush_thread_cache();
+    }
+
+    collecting_.store(false, std::memory_order_release);
+    return total_drained;
 }
 
 CollectionStats Collector::last_stats() const noexcept {

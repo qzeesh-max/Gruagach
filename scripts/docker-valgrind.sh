@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_TAG="gruagach-linux:toolchain"
+REBUILD=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rebuild)
+            REBUILD=1
+            shift
+            ;;
+        --tag)
+            IMAGE_TAG="$2"
+            shift 2
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if ! docker info >/dev/null 2>&1; then
+    echo "Docker daemon is not reachable. Start Docker (e.g., 'colima start') and retry." >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if [[ "$REBUILD" -eq 1 ]] || ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+    "$SCRIPT_DIR/docker-build.sh" --target toolchain --tag "$IMAGE_TAG"
+elif ! docker run --rm "$IMAGE_TAG" command -v valgrind >/dev/null 2>&1; then
+    echo "Valgrind not found in $IMAGE_TAG; rebuilding toolchain image..."
+    "$SCRIPT_DIR/docker-build.sh" --target toolchain --tag "$IMAGE_TAG"
+fi
+
+exec docker run --rm \
+    --cap-add=SYS_PTRACE \
+    -v "$REPO_ROOT":/workspace \
+    -w /workspace \
+    "$IMAGE_TAG" \
+    bash -euo pipefail -c '
+        echo "=== 1. Valgrind Memcheck (non-forking tests incl. exit drain) ==="
+        cmake -S /workspace -B /tmp/gruagach-valgrind-build -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DGRUAGACH_BUILD_BENCHMARKS=OFF
+        cmake --build /tmp/gruagach-valgrind-build
+
+        for t in test_gc_exit_drain test_allocator_edge_cases test_treiber_stack test_reflection test_reflection_complex; do
+            echo "--- valgrind: $t ---"
+            valgrind \
+                --leak-check=full \
+                --show-leak-kinds=all \
+                --errors-for-leak-kinds=all \
+                --track-origins=yes \
+                --error-exitcode=1 \
+                "/tmp/gruagach-valgrind-build/$t"
+        done
+
+        echo ""
+        echo "=== 2. LeakSanitizer (ALL 11 test suites + demo) ==="
+        cmake -S /workspace -B /tmp/gruagach-lsan-build -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DGRUAGACH_ENABLE_LSAN=ON \
+            -DGRUAGACH_BUILD_BENCHMARKS=OFF
+        cmake --build /tmp/gruagach-lsan-build
+        LSAN_OPTIONS=detect_leaks=1 ctest --test-dir /tmp/gruagach-lsan-build --output-on-failure -V
+        LSAN_OPTIONS=detect_leaks=1 /tmp/gruagach-lsan-build/gruagach_demo
+    '

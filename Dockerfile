@@ -1,7 +1,7 @@
 FROM gcc:16 AS toolchain
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake ninja-build python3 \
+    && apt-get install -y --no-install-recommends cmake ninja-build python3 valgrind \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace

@@ -202,6 +202,46 @@ inline ThreadSlabCache* get_tlab() noexcept {
     return create_tlab_slow();
 }
 
+void destroy_current_thread_tlab() noexcept {
+#if defined(_WIN32)
+    if (!g_tlab_key_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto* tlab = static_cast<ThreadSlabCache*>(TlsGetValue(g_tlab_tls_idx));
+    if (tlab == nullptr) {
+        return;
+    }
+    TlsSetValue(g_tlab_tls_idx, nullptr);
+    FlsSetValue(g_tlab_fls_idx, nullptr);
+    tlab->flush_to_owner();
+    delete tlab;
+#else
+    auto* tlab = get_tlab_if_exists();
+    if (tlab == nullptr) {
+        return;
+    }
+    if (g_tlab_key_ready.load(std::memory_order_acquire)) {
+        pthread_setspecific(g_tlab_key, nullptr);
+    }
+#if !defined(__APPLE__)
+    t_tlab_ptr = nullptr;
+#endif
+    tlab->flush_to_owner();
+    delete tlab;
+#endif
+}
+
+struct TlabProcessExitGuard {
+    ~TlabProcessExitGuard() noexcept {
+        destroy_current_thread_tlab();
+    }
+};
+
+// Constructed before main(), so ~TlabProcessExitGuard() runs after
+// Collector::~Collector() and SlabAllocator::~SlabAllocator(), releasing the
+// main thread's ThreadSlabCache on normal process exit.
+TlabProcessExitGuard g_tlab_exit_guard{};
+
 std::uint32_t register_allocator(SlabAllocator* self, std::uint64_t& out_gen) noexcept {
     for (std::uint32_t i = 0; i < kMaxAllocatorSlots; ++i) {
         SlabAllocator* expected = nullptr;

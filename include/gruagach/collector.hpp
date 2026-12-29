@@ -20,6 +20,7 @@ std::int64_t current_process_id() noexcept;
 struct CollectorConfig {
     bool scan_globals = true;
     std::size_t auto_collect_threshold_bytes = 0;  // 0 = manual collection
+    bool drain_on_exit = true;
 };
 
 struct CollectionStats {
@@ -69,6 +70,12 @@ public:
     // Must be called on the main process. Drains pending_deletes_, executes
     // object destructors, and returns memory to the slab allocator.
     std::size_t process_deletes() noexcept;
+
+    // Drains pending_deletes_, all intake shards, and all remaining tracked
+    // objects without forking. Executes ~T() for Active objects on the calling
+    // thread (skipping Aborted allocations) and deallocates/unmaps all blocks.
+    // Automatically invoked by ~Collector() when config_.drain_on_exit is true.
+    std::size_t drain_all() noexcept;
 
     // Lock-free explicit root registration.
     bool add_root(void** slot) noexcept;
