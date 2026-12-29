@@ -53,31 +53,61 @@ def main() -> int:
         )
     lines.append("")
 
-    # 1. Small allocations
+    # 1. Small allocations (separated Alloc vs Free / Async Collect)
     lines.append("## 1. Small Allocation Comparison (50,000 × 64B objects)")
     lines.append("")
-    lines.append("| Allocator | macOS (ns/op) | macOS (ops/s) | Linux (ns/op) | Linux (ops/s) | Linux/macOS Throughput |")
-    lines.append("|-----------|--------------:|--------------:|--------------:|--------------:|-----------------------:|")
+    lines.append("### 1a. Allocation Only")
+    lines.append("")
+    lines.append("| Allocator | macOS Alloc (ns/op) | macOS Alloc (ops/s) | Linux Alloc (ns/op) | Linux Alloc (ops/s) | Linux/macOS Throughput |")
+    lines.append("|-----------|--------------------:|--------------------:|--------------------:|--------------------:|-----------------------:|")
     lin_small = {r["label"]: r for r in lin["alloc_small"]}
     for rm in mac["alloc_small"]:
         rl = lin_small[rm["label"]]
         lines.append(
-            f"| `{rm['label']}` | {rm['ns_per_op']:,.1f} | {rm['ops_per_sec']:,.0f} | "
-            f"{rl['ns_per_op']:,.1f} | {rl['ops_per_sec']:,.0f} | {fmt_ratio(rl['ops_per_sec'], rm['ops_per_sec'])} |"
+            f"| `{rm['label']}` | {rm['alloc_ns_per_op']:,.1f} | {rm['alloc_ops_per_sec']:,.0f} | "
+            f"{rl['alloc_ns_per_op']:,.1f} | {rl['alloc_ops_per_sec']:,.0f} | {fmt_ratio(rl['alloc_ops_per_sec'], rm['alloc_ops_per_sec'])} |"
+        )
+    lines.append("")
+    lines.append("### 1b. Free / Async Collect & Combined")
+    lines.append("")
+    lines.append("| Allocator | macOS Free (ns/op) | macOS STW (µs) | macOS Delete (ms) | macOS Total (ns/op) | Linux Free (ns/op) | Linux STW (µs) | Linux Delete (ms) | Linux Total (ns/op) |")
+    lines.append("|-----------|-------------------:|---------------:|------------------:|--------------------:|-------------------:|---------------:|------------------:|--------------------:|")
+    for rm in mac["alloc_small"]:
+        rl = lin_small[rm["label"]]
+        m_stw = f"{rm['stw_us']:.1f}" if rm["stw_us"] > 0 else "-"
+        l_stw = f"{rl['stw_us']:.1f}" if rl["stw_us"] > 0 else "-"
+        lines.append(
+            f"| `{rm['label']}` | {rm['free_ns_per_op']:,.1f} | {m_stw} | {rm['delete_dispatch_ms']:.2f} | {rm['total_ns_per_op']:,.1f} | "
+            f"{rl['free_ns_per_op']:,.1f} | {l_stw} | {rl['delete_dispatch_ms']:.2f} | {rl['total_ns_per_op']:,.1f} |"
         )
     lines.append("")
 
-    # 2. Large allocations
+    # 2. Large allocations (separated Alloc vs Free / Async Collect)
     lines.append("## 2. Large Allocation Comparison (256 × 32 KB objects)")
     lines.append("")
-    lines.append("| Allocator | macOS (ms) | macOS (ops/s) | Linux (ms) | Linux (ops/s) | Linux/macOS Throughput |")
-    lines.append("|-----------|-----------:|--------------:|-----------:|--------------:|-----------------------:|")
+    lines.append("### 2a. Allocation Only")
+    lines.append("")
+    lines.append("| Allocator | macOS Alloc (ms) | macOS Alloc (ops/s) | Linux Alloc (ms) | Linux Alloc (ops/s) | Linux/macOS Throughput |")
+    lines.append("|-----------|-----------------:|--------------------:|-----------------:|--------------------:|-----------------------:|")
     lin_large = {r["label"]: r for r in lin["alloc_large"]}
     for rm in mac["alloc_large"]:
         rl = lin_large[rm["label"]]
         lines.append(
-            f"| `{rm['label']}` | {rm['avg_ms']:.2f} | {rm['ops_per_sec']:,.0f} | "
-            f"{rl['avg_ms']:.2f} | {rl['ops_per_sec']:,.0f} | {fmt_ratio(rl['ops_per_sec'], rm['ops_per_sec'])} |"
+            f"| `{rm['label']}` | {rm['alloc_ms']:.2f} | {rm['alloc_ops_per_sec']:,.0f} | "
+            f"{rl['alloc_ms']:.2f} | {rl['alloc_ops_per_sec']:,.0f} | {fmt_ratio(rl['alloc_ops_per_sec'], rm['alloc_ops_per_sec'])} |"
+        )
+    lines.append("")
+    lines.append("### 2b. Free / Async Collect & Combined")
+    lines.append("")
+    lines.append("| Allocator | macOS Free (ms) | macOS STW (µs) | macOS Delete (ms) | macOS Total (ms) | Linux Free (ms) | Linux STW (µs) | Linux Delete (ms) | Linux Total (ms) |")
+    lines.append("|-----------|----------------:|---------------:|------------------:|-----------------:|----------------:|---------------:|------------------:|-----------------:|")
+    for rm in mac["alloc_large"]:
+        rl = lin_large[rm["label"]]
+        m_stw = f"{rm['stw_us']:.1f}" if rm["stw_us"] > 0 else "-"
+        l_stw = f"{rl['stw_us']:.1f}" if rl["stw_us"] > 0 else "-"
+        lines.append(
+            f"| `{rm['label']}` | {rm['free_ms']:.2f} | {m_stw} | {rm['delete_dispatch_ms']:.2f} | {rm['total_ms']:.2f} | "
+            f"{rl['free_ms']:.2f} | {l_stw} | {rl['delete_dispatch_ms']:.2f} | {rl['total_ms']:.2f} |"
         )
     lines.append("")
 
@@ -141,8 +171,13 @@ def main() -> int:
     lines.append("")
     lines.append("| Metric | macOS | Linux |")
     lines.append("|--------|------:|------:|")
-    lines.append(f"| Average cycle time (ms) | {cm['avg_ms']:.2f} | {cl['avg_ms']:.2f} |")
-    lines.append(f"| Throughput (obj/s) | {cm['objs_per_sec']:,.0f} | {cl['objs_per_sec']:,.0f} |")
+    lines.append(f"| Allocation time (ms) | {cm['alloc_ms']:.2f} | {cl['alloc_ms']:.2f} |")
+    lines.append(f"| Allocation throughput (obj/s) | {cm['alloc_objs_per_sec']:,.0f} | {cl['alloc_objs_per_sec']:,.0f} |")
+    lines.append(f"| Async collect + free time (ms) | {cm['free_ms']:.2f} | {cl['free_ms']:.2f} |")
+    lines.append(f"| Async collect + free throughput (obj/s) | {cm['free_objs_per_sec']:,.0f} | {cl['free_objs_per_sec']:,.0f} |")
+    lines.append(f"| STW pause p50 (µs) | {cm['stw_p50_us']:.1f} | {cl['stw_p50_us']:.1f} |")
+    lines.append(f"| Main-thread delete dispatch (ms) | {cm['delete_dispatch_ms']:.2f} | {cl['delete_dispatch_ms']:.2f} |")
+    lines.append(f"| Combined alloc + free (ms) | {cm['total_ms']:.2f} | {cl['total_ms']:.2f} |")
     lines.append(f"| Bytes reclaimed | {cm['bytes_reclaimed']:,} | {cl['bytes_reclaimed']:,} |")
     lines.append("| `std::shared_ptr` reclamation | 0% (leaks cycle) | 0% (leaks cycle) |")
     lines.append("")
@@ -164,12 +199,24 @@ def main() -> int:
     if "tlab_mt_alloc_burst" in mac and "tlab_mt_alloc_burst" in lin:
         lines.append("## 9. TLAB Multithreaded Allocation Burst (25,000 × 64B per Thread)")
         lines.append("")
+        lines.append("### 9a. Allocation Only (Barrier-Synchronized Workers)")
+        lines.append("")
         lines.append("| Threads | macOS GC (ops/s) | macOS Scale | macOS raw (ops/s) | macOS shared (ops/s) | Linux GC (ops/s) | Linux Scale | Linux raw (ops/s) | Linux shared (ops/s) |")
         lines.append("|--------:|-----------------:|------------:|------------------:|---------------------:|-----------------:|------------:|------------------:|---------------------:|")
         for rm, rl in zip(mac["tlab_mt_alloc_burst"], lin["tlab_mt_alloc_burst"]):
             lines.append(
-                f"| {rm['threads']} | {rm['gc_ops_per_sec']:,.0f} | {rm['gc_scaling_vs_1t']:.2f}× | {rm['raw_ops_per_sec']:,.0f} | {rm['shared_ops_per_sec']:,.0f} | "
-                f"{rl['gc_ops_per_sec']:,.0f} | {rl['gc_scaling_vs_1t']:.2f}× | {rl['raw_ops_per_sec']:,.0f} | {rl['shared_ops_per_sec']:,.0f} |"
+                f"| {rm['threads']} | {rm['gc_alloc_ops_per_sec']:,.0f} | {rm['gc_alloc_scaling_vs_1t']:.2f}× | {rm['raw_alloc_ops_per_sec']:,.0f} | {rm['shared_alloc_ops_per_sec']:,.0f} | "
+                f"{rl['gc_alloc_ops_per_sec']:,.0f} | {rl['gc_alloc_scaling_vs_1t']:.2f}× | {rl['raw_alloc_ops_per_sec']:,.0f} | {rl['shared_alloc_ops_per_sec']:,.0f} |"
+            )
+        lines.append("")
+        lines.append("### 9b. Free / Async Collect")
+        lines.append("")
+        lines.append("| Threads | macOS GC Free (ms) | macOS STW (µs) | macOS Del (ms) | macOS raw (ms) | macOS shared (ms) | Linux GC Free (ms) | Linux STW (µs) | Linux Del (ms) | Linux raw (ms) | Linux shared (ms) |")
+        lines.append("|--------:|-------------------:|---------------:|---------------:|---------------:|------------------:|-------------------:|---------------:|---------------:|---------------:|------------------:|")
+        for rm, rl in zip(mac["tlab_mt_alloc_burst"], lin["tlab_mt_alloc_burst"]):
+            lines.append(
+                f"| {rm['threads']} | {rm['gc_free_ms']:.2f} | {rm['gc_stw_us']:.1f} | {rm['gc_delete_ms']:.2f} | {rm['raw_free_ms']:.2f} | {rm['shared_free_ms']:.2f} | "
+                f"{rl['gc_free_ms']:.2f} | {rl['gc_stw_us']:.1f} | {rl['gc_delete_ms']:.2f} | {rl['raw_free_ms']:.2f} | {rl['shared_free_ms']:.2f} |"
             )
         lines.append("")
 
@@ -180,9 +227,13 @@ def main() -> int:
         lines.append("")
         lines.append("| Metric | macOS | Linux |")
         lines.append("|--------|------:|------:|")
-        lines.append(f"| Average cycle time (ms) | {mm['avg_ms']:.2f} | {ml['avg_ms']:.2f} |")
-        lines.append(f"| Throughput (obj/s) | {mm['ops_per_sec']:,.0f} | {ml['ops_per_sec']:,.0f} |")
+        lines.append(f"| Allocation time (ms) | {mm['alloc_ms']:.2f} | {ml['alloc_ms']:.2f} |")
+        lines.append(f"| Allocation throughput (obj/s) | {mm['alloc_ops_per_sec']:,.0f} | {ml['alloc_ops_per_sec']:,.0f} |")
+        lines.append(f"| Async collect + free time (ms) | {mm['free_ms']:.2f} | {ml['free_ms']:.2f} |")
+        lines.append(f"| Async collect + free throughput (obj/s) | {mm['free_ops_per_sec']:,.0f} | {ml['free_ops_per_sec']:,.0f} |")
         lines.append(f"| STW p50 (µs) | {mm['stw_p50_us']:.1f} | {ml['stw_p50_us']:.1f} |")
+        lines.append(f"| Main-thread delete dispatch (ms) | {mm['delete_dispatch_ms']:.2f} | {ml['delete_dispatch_ms']:.2f} |")
+        lines.append(f"| Combined alloc + free (ms) | {mm['total_ms']:.2f} | {ml['total_ms']:.2f} |")
         lines.append(f"| Bytes reclaimed | {mm['bytes_reclaimed']:,} | {ml['bytes_reclaimed']:,} |")
         lines.append("")
 

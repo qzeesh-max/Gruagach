@@ -10,6 +10,8 @@
 
 namespace gruagach {
 
+struct ThreadSlabCache;
+
 enum class AllocState : std::uint8_t {
     Active = 0,
     Aborted = 1,
@@ -43,14 +45,14 @@ struct SlabChunk {
 };
 
 // Lock-free mmap-backed slab allocator with per-thread slab caches (TLABs),
-// central batch-transfer Treiber stacks, and cache-line-striped stats.
-// Fast-path small allocations and frees execute zero atomics and zero locks.
+// central batch-transfer Treiber stacks, and exclusive per-thread stat slots.
+// Fast-path small allocations and frees execute zero RMW atomics and zero locks.
 class SlabAllocator {
 public:
     static constexpr std::size_t kNumSizeClasses = 8;
     static constexpr std::uint8_t kLargeClass = static_cast<std::uint8_t>(kNumSizeClasses);
     static constexpr std::size_t kSlabSize = 256 * 1024;
-    static constexpr std::size_t kNumStatStripes = 16;
+    static constexpr std::size_t kNumDirectStatSlots = 64;
     static constexpr std::uint32_t kInvalidSlot = ~std::uint32_t{0};
 
     static constexpr std::array<std::size_t, kNumSizeClasses> kClassSizes = {
@@ -58,6 +60,17 @@ public:
     };
     static constexpr std::array<std::size_t, kNumSizeClasses> kTlabBatchSizes = {
         64, 64, 32, 32, 16, 16, 8, 8,
+    };
+
+    struct alignas(64) DirectStatSlot {
+        std::atomic<std::int64_t> bytes{0};
+        std::atomic<std::int64_t> count{0};
+        std::atomic<bool> claimed{false};
+    };
+
+    struct alignas(64) StatStripe {
+        std::atomic<std::int64_t> bytes{0};
+        std::atomic<std::int64_t> count{0};
     };
 
     SlabAllocator() noexcept;
@@ -68,7 +81,8 @@ public:
 
     AllocHeader* allocate(std::size_t size,
                           std::size_t alignment,
-                          const TypeDescriptor* desc) noexcept;
+                          const TypeDescriptor* desc,
+                          std::uint32_t* out_shard = nullptr) noexcept;
 
     void deallocate(AllocHeader* hdr) noexcept;
 
@@ -82,23 +96,26 @@ public:
     std::size_t alloc_count() const noexcept;
 
 private:
-    struct alignas(64) StatStripe {
-        std::atomic<std::int64_t> bytes{0};
-        std::atomic<std::int64_t> count{0};
-    };
+    friend struct ThreadSlabCache;
 
     static std::size_t effective_alignment(std::size_t alignment) noexcept;
     static std::size_t total_required_bytes(std::size_t size, std::size_t alignment) noexcept;
     static std::uint8_t select_size_class(std::size_t required) noexcept;
     static std::size_t round_up_page(std::size_t bytes) noexcept;
 
+    DirectStatSlot* claim_stat_slot() noexcept;
+    void release_stat_slot(DirectStatSlot* slot, std::int64_t bytes, std::int64_t count) noexcept;
+    void bind_tlab(ThreadSlabCache* tlab) noexcept;
+    void detach_tlab(ThreadSlabCache* tlab) noexcept;
+
     AllocHeader* refill_class_batch(std::uint8_t size_class, std::uint16_t& out_count) noexcept;
-    AllocHeader* pop_small_slot(std::uint8_t size_class) noexcept;
-    void push_small_slot(std::uint8_t size_class, AllocHeader* hdr) noexcept;
+    AllocHeader* pop_small_slot_slow(ThreadSlabCache* tlab, std::uint8_t size_class) noexcept;
+    void push_small_slot_slow(ThreadSlabCache* tlab, std::uint8_t size_class, AllocHeader* hdr) noexcept;
 
     std::array<TreiberStack<AllocHeader, &AllocHeader::batch_next>, kNumSizeClasses> central_batches_{};
     TreiberStack<SlabChunk, &SlabChunk::next> chunks_{};
-    std::array<StatStripe, kNumStatStripes> stat_stripes_{};
+    std::array<DirectStatSlot, kNumDirectStatSlots> direct_stats_{};
+    StatStripe overflow_stripe_{};
 
     std::uint32_t slot_idx_ = kInvalidSlot;
     std::uint64_t generation_ = 0;

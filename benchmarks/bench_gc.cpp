@@ -134,13 +134,84 @@ private:
     asm volatile("" : : "r"(buf) : "memory");
 }
 
+struct GcReclaimTiming {
+    double free_ms = 0.0;
+    double stw_us = 0.0;
+    double delete_dispatch_ms = 0.0;
+    std::size_t collected = 0;
+    std::size_t bytes_reclaimed = 0;
+};
+
+inline GcReclaimTiming measure_gc_reclaim(gruagach::Collector& gc,
+                                          std::size_t expected_objects,
+                                          const char* bench_name) {
+    const auto f0 = Clock::now();
+    if (!gc.collect_async()) {
+        std::fprintf(stderr, "ERROR: collect_async() failed in %s\n", bench_name);
+        std::exit(1);
+    }
+    gc.wait_for_collection();
+    const auto st = gc.last_stats();
+    const auto d0 = Clock::now();
+    const std::size_t deleted = gc.process_deletes();
+    const auto f1 = Clock::now();
+
+    if (deleted != expected_objects) {
+        std::fprintf(stderr, "WARN [%s]: expected %zu reclaimed objects, got %zu (live=%zu)\n",
+                     bench_name, expected_objects, deleted, st.live_objects);
+    }
+    return GcReclaimTiming{
+        .free_ms = elapsed_ms(f0, f1),
+        .stw_us = static_cast<double>(st.stw_pause_us),
+        .delete_dispatch_ms = elapsed_ms(d0, f1),
+        .collected = deleted,
+        .bytes_reclaimed = st.bytes_reclaimed,
+    };
+}
+
 struct AllocResult {
     std::string label;
     std::size_t objects = 0;
-    double avg_ms = 0.0;
-    double ops_per_sec = 0.0;
-    double ns_per_op = 0.0;
+    double alloc_ms = 0.0;
+    double alloc_ops_per_sec = 0.0;
+    double alloc_ns_per_op = 0.0;
+    double free_ms = 0.0;
+    double free_ops_per_sec = 0.0;
+    double free_ns_per_op = 0.0;
+    double total_ms = 0.0;
+    double total_ops_per_sec = 0.0;
+    double total_ns_per_op = 0.0;
+    double stw_us = 0.0;
+    double delete_dispatch_ms = 0.0;
 };
+
+inline AllocResult finalize_alloc_result(const char* name,
+                                         std::size_t objects,
+                                         int rounds,
+                                         double sum_alloc_ms,
+                                         double sum_free_ms,
+                                         double sum_stw_us,
+                                         double sum_delete_ms) {
+    const double n = static_cast<double>(objects);
+    const double alloc_ms = sum_alloc_ms / rounds;
+    const double free_ms = sum_free_ms / rounds;
+    const double total_ms = alloc_ms + free_ms;
+    return AllocResult{
+        .label = name,
+        .objects = objects,
+        .alloc_ms = alloc_ms,
+        .alloc_ops_per_sec = alloc_ms > 0.0 ? n / (alloc_ms / 1000.0) : 0.0,
+        .alloc_ns_per_op = (alloc_ms * 1e6) / n,
+        .free_ms = free_ms,
+        .free_ops_per_sec = free_ms > 0.0 ? n / (free_ms / 1000.0) : 0.0,
+        .free_ns_per_op = (free_ms * 1e6) / n,
+        .total_ms = total_ms,
+        .total_ops_per_sec = total_ms > 0.0 ? n / (total_ms / 1000.0) : 0.0,
+        .total_ns_per_op = (total_ms * 1e6) / n,
+        .stw_us = sum_stw_us / rounds,
+        .delete_dispatch_ms = sum_delete_ms / rounds,
+    };
+}
 
 [[gnu::noinline]] void alloc_small_gc_batch(std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) {
@@ -160,58 +231,112 @@ std::vector<AllocResult> bench_alloc_small(gruagach::Collector& gc) {
     constexpr std::size_t kObjects = 50000;
     constexpr int kRounds = 5;
 
-    auto run_metric = [&](const char* name, auto&& fn) {
-        // Warmup
-        fn();
-        double total_ms = 0.0;
-        for (int r = 0; r < kRounds; ++r) {
-            const auto t0 = Clock::now();
-            fn();
-            const auto t1 = Clock::now();
-            total_ms += elapsed_ms(t0, t1);
-        }
-        const double avg_ms = total_ms / kRounds;
-        const double ops = (static_cast<double>(kObjects) / (avg_ms / 1000.0));
-        const double ns = (avg_ms * 1e6) / static_cast<double>(kObjects);
-        return AllocResult{name, kObjects, avg_ms, ops, ns};
-    };
-
     std::vector<AllocResult> out;
-    out.push_back(run_metric("gc_new_and_collect", [&]() {
+
+    // Gruagach GC (alloc isolated from async collect + delete dispatch)
+    {
         alloc_small_gc_batch(kObjects);
         scrub_stack();
-        gc.collect();
-    }));
+        (void)measure_gc_reclaim(gc, kObjects, "gruagach_gc warmup");
 
-    out.push_back(run_metric("raw_new_delete", [&]() {
-        std::vector<SmallObj*> v;
-        v.reserve(kObjects);
-        for (std::size_t i = 0; i < kObjects; ++i) {
-            v.push_back(new SmallObj(i));
+        double sum_a = 0.0, sum_f = 0.0, sum_stw = 0.0, sum_del = 0.0;
+        for (int r = 0; r < kRounds; ++r) {
+            const auto a0 = Clock::now();
+            alloc_small_gc_batch(kObjects);
+            const auto a1 = Clock::now();
+            scrub_stack();
+            const auto rec = measure_gc_reclaim(gc, kObjects, "gruagach_gc");
+            sum_a += elapsed_ms(a0, a1);
+            sum_f += rec.free_ms;
+            sum_stw += rec.stw_us;
+            sum_del += rec.delete_dispatch_ms;
         }
-        for (auto* p : v) {
-            do_not_optimize(p);
-            delete p;
-        }
-    }));
+        out.push_back(finalize_alloc_result("gruagach_gc", kObjects, kRounds, sum_a, sum_f, sum_stw, sum_del));
+    }
 
-    out.push_back(run_metric("make_unique", [&]() {
-        std::vector<std::unique_ptr<SmallObj>> v;
-        v.reserve(kObjects);
-        for (std::size_t i = 0; i < kObjects; ++i) {
-            v.push_back(std::make_unique<SmallObj>(i));
+    // raw new / delete
+    {
+        auto run_once = [&](double& a_ms, double& f_ms) {
+            std::vector<SmallObj*> v;
+            v.reserve(kObjects);
+            const auto a0 = Clock::now();
+            for (std::size_t i = 0; i < kObjects; ++i) {
+                v.push_back(new SmallObj(i));
+            }
+            const auto a1 = Clock::now();
+            do_not_optimize(v.data());
+            const auto f0 = Clock::now();
+            for (auto* p : v) {
+                do_not_optimize(p);
+                delete p;
+            }
+            const auto f1 = Clock::now();
+            a_ms = elapsed_ms(a0, a1);
+            f_ms = elapsed_ms(f0, f1);
+        };
+        double a = 0.0, f = 0.0, sum_a = 0.0, sum_f = 0.0;
+        run_once(a, f);
+        for (int r = 0; r < kRounds; ++r) {
+            run_once(a, f);
+            sum_a += a;
+            sum_f += f;
         }
-        do_not_optimize(v.data());
-    }));
+        out.push_back(finalize_alloc_result("raw_new_delete", kObjects, kRounds, sum_a, sum_f, 0.0, sum_f));
+    }
 
-    out.push_back(run_metric("make_shared", [&]() {
-        std::vector<std::shared_ptr<SmallObj>> v;
-        v.reserve(kObjects);
-        for (std::size_t i = 0; i < kObjects; ++i) {
-            v.push_back(std::make_shared<SmallObj>(i));
+    // std::make_unique
+    {
+        auto run_once = [&](double& a_ms, double& f_ms) {
+            std::vector<std::unique_ptr<SmallObj>> v;
+            v.reserve(kObjects);
+            const auto a0 = Clock::now();
+            for (std::size_t i = 0; i < kObjects; ++i) {
+                v.push_back(std::make_unique<SmallObj>(i));
+            }
+            const auto a1 = Clock::now();
+            do_not_optimize(v.data());
+            const auto f0 = Clock::now();
+            v.clear();
+            const auto f1 = Clock::now();
+            a_ms = elapsed_ms(a0, a1);
+            f_ms = elapsed_ms(f0, f1);
+        };
+        double a = 0.0, f = 0.0, sum_a = 0.0, sum_f = 0.0;
+        run_once(a, f);
+        for (int r = 0; r < kRounds; ++r) {
+            run_once(a, f);
+            sum_a += a;
+            sum_f += f;
         }
-        do_not_optimize(v.data());
-    }));
+        out.push_back(finalize_alloc_result("make_unique", kObjects, kRounds, sum_a, sum_f, 0.0, sum_f));
+    }
+
+    // std::make_shared
+    {
+        auto run_once = [&](double& a_ms, double& f_ms) {
+            std::vector<std::shared_ptr<SmallObj>> v;
+            v.reserve(kObjects);
+            const auto a0 = Clock::now();
+            for (std::size_t i = 0; i < kObjects; ++i) {
+                v.push_back(std::make_shared<SmallObj>(i));
+            }
+            const auto a1 = Clock::now();
+            do_not_optimize(v.data());
+            const auto f0 = Clock::now();
+            v.clear();
+            const auto f1 = Clock::now();
+            a_ms = elapsed_ms(a0, a1);
+            f_ms = elapsed_ms(f0, f1);
+        };
+        double a = 0.0, f = 0.0, sum_a = 0.0, sum_f = 0.0;
+        run_once(a, f);
+        for (int r = 0; r < kRounds; ++r) {
+            run_once(a, f);
+            sum_a += a;
+            sum_f += f;
+        }
+        out.push_back(finalize_alloc_result("make_shared", kObjects, kRounds, sum_a, sum_f, 0.0, sum_f));
+    }
 
     return out;
 }
@@ -220,39 +345,56 @@ std::vector<AllocResult> bench_alloc_large(gruagach::Collector& gc) {
     constexpr std::size_t kObjects = 256;
     constexpr int kRounds = 5;
 
-    auto run_metric = [&](const char* name, auto&& fn) {
-        fn();
-        double total_ms = 0.0;
-        for (int r = 0; r < kRounds; ++r) {
-            const auto t0 = Clock::now();
-            fn();
-            const auto t1 = Clock::now();
-            total_ms += elapsed_ms(t0, t1);
-        }
-        const double avg_ms = total_ms / kRounds;
-        const double ops = static_cast<double>(kObjects) / (avg_ms / 1000.0);
-        const double ns = (avg_ms * 1e6) / static_cast<double>(kObjects);
-        return AllocResult{name, kObjects, avg_ms, ops, ns};
-    };
-
     std::vector<AllocResult> out;
-    out.push_back(run_metric("gc_new_large_mmap", [&]() {
+
+    {
         alloc_large_gc_batch(kObjects);
         scrub_stack();
-        gc.collect();
-    }));
+        (void)measure_gc_reclaim(gc, kObjects, "gruagach_gc_large warmup");
 
-    out.push_back(run_metric("raw_new_delete_large", [&]() {
-        std::vector<LargeObj*> v;
-        v.reserve(kObjects);
-        for (std::size_t i = 0; i < kObjects; ++i) {
-            v.push_back(new LargeObj(static_cast<std::byte>(i & 0xFF)));
+        double sum_a = 0.0, sum_f = 0.0, sum_stw = 0.0, sum_del = 0.0;
+        for (int r = 0; r < kRounds; ++r) {
+            const auto a0 = Clock::now();
+            alloc_large_gc_batch(kObjects);
+            const auto a1 = Clock::now();
+            scrub_stack();
+            const auto rec = measure_gc_reclaim(gc, kObjects, "gruagach_gc_large");
+            sum_a += elapsed_ms(a0, a1);
+            sum_f += rec.free_ms;
+            sum_stw += rec.stw_us;
+            sum_del += rec.delete_dispatch_ms;
         }
-        for (auto* p : v) {
-            do_not_optimize(p);
-            delete p;
+        out.push_back(finalize_alloc_result("gruagach_gc_large", kObjects, kRounds, sum_a, sum_f, sum_stw, sum_del));
+    }
+
+    {
+        auto run_once = [&](double& a_ms, double& f_ms) {
+            std::vector<LargeObj*> v;
+            v.reserve(kObjects);
+            const auto a0 = Clock::now();
+            for (std::size_t i = 0; i < kObjects; ++i) {
+                v.push_back(new LargeObj(static_cast<std::byte>(i & 0xFF)));
+            }
+            const auto a1 = Clock::now();
+            do_not_optimize(v.data());
+            const auto f0 = Clock::now();
+            for (auto* p : v) {
+                do_not_optimize(p);
+                delete p;
+            }
+            const auto f1 = Clock::now();
+            a_ms = elapsed_ms(a0, a1);
+            f_ms = elapsed_ms(f0, f1);
+        };
+        double a = 0.0, f = 0.0, sum_a = 0.0, sum_f = 0.0;
+        run_once(a, f);
+        for (int r = 0; r < kRounds; ++r) {
+            run_once(a, f);
+            sum_a += a;
+            sum_f += f;
         }
-    }));
+        out.push_back(finalize_alloc_result("raw_new_delete_large", kObjects, kRounds, sum_a, sum_f, 0.0, sum_f));
+    }
 
     return out;
 }
@@ -532,8 +674,13 @@ MtScaleResult bench_multithreaded(gruagach::Collector& gc, int num_threads) {
 
 struct CyclicResult {
     std::size_t nodes = 10000;
-    double avg_ms = 0.0;
-    double objs_per_sec = 0.0;
+    double alloc_ms = 0.0;
+    double alloc_objs_per_sec = 0.0;
+    double free_ms = 0.0;
+    double free_objs_per_sec = 0.0;
+    double stw_p50_us = 0.0;
+    double delete_dispatch_ms = 0.0;
+    double total_ms = 0.0;
     std::size_t bytes_reclaimed = 0;
 };
 
@@ -557,26 +704,39 @@ CyclicResult bench_cyclic_reclamation(gruagach::Collector& gc) {
     // Warmup
     alloc_cyclic_graph(kNodes);
     scrub_stack();
-    (void)gc.collect();
+    (void)measure_gc_reclaim(gc, kNodes, "cyclic warmup");
 
-    double total_ms = 0.0;
+    double sum_alloc = 0.0;
+    double sum_free = 0.0;
+    double sum_del = 0.0;
+    std::vector<double> stws;
     std::size_t bytes = 0;
     for (int r = 0; r < kRounds; ++r) {
+        const auto a0 = Clock::now();
         alloc_cyclic_graph(kNodes);
+        const auto a1 = Clock::now();
         scrub_stack();
-        const auto t0 = Clock::now();
-        const auto st = gc.collect();
-        const auto t1 = Clock::now();
-        total_ms += elapsed_ms(t0, t1);
-        bytes = st.bytes_reclaimed;
+        const auto rec = measure_gc_reclaim(gc, kNodes, "cyclic_reclamation");
+        sum_alloc += elapsed_ms(a0, a1);
+        sum_free += rec.free_ms;
+        sum_del += rec.delete_dispatch_ms;
+        stws.push_back(rec.stw_us);
+        bytes = rec.bytes_reclaimed;
     }
 
-    CyclicResult res{};
-    res.nodes = kNodes;
-    res.avg_ms = total_ms / kRounds;
-    res.objs_per_sec = static_cast<double>(kNodes) / (res.avg_ms / 1000.0);
-    res.bytes_reclaimed = bytes;
-    return res;
+    const double alloc_ms = sum_alloc / kRounds;
+    const double free_ms = sum_free / kRounds;
+    return CyclicResult{
+        .nodes = kNodes,
+        .alloc_ms = alloc_ms,
+        .alloc_objs_per_sec = static_cast<double>(kNodes) / (alloc_ms / 1000.0),
+        .free_ms = free_ms,
+        .free_objs_per_sec = static_cast<double>(kNodes) / (free_ms / 1000.0),
+        .stw_p50_us = percentile(stws, 0.50),
+        .delete_dispatch_ms = sum_del / kRounds,
+        .total_ms = alloc_ms + free_ms,
+        .bytes_reclaimed = bytes,
+    };
 }
 
 struct StackRealisticResult {
@@ -665,106 +825,244 @@ StackRealisticResult bench_stack_realistic(int num_threads) {
     return res;
 }
 
+[[gnu::noinline]] void alloc_tlab_worker(std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* p = GC_NEW(SmallObj, i);
+        do_not_optimize(p);
+    }
+}
+
 struct TlabBurstResult {
     int threads = 0;
     std::size_t total_objects = 0;
-    double gc_ops_per_sec = 0.0;
-    double gc_ns_per_op = 0.0;
-    double raw_ops_per_sec = 0.0;
-    double raw_ns_per_op = 0.0;
-    double shared_ops_per_sec = 0.0;
-    double shared_ns_per_op = 0.0;
-    double gc_scaling_vs_1t = 1.0;
+    double gc_alloc_ms = 0.0;
+    double gc_alloc_ops_per_sec = 0.0;
+    double gc_alloc_ns_per_op = 0.0;
+    double gc_free_ms = 0.0;
+    double gc_free_ops_per_sec = 0.0;
+    double gc_free_ns_per_op = 0.0;
+    double gc_stw_us = 0.0;
+    double gc_delete_ms = 0.0;
+    double raw_alloc_ms = 0.0;
+    double raw_alloc_ops_per_sec = 0.0;
+    double raw_alloc_ns_per_op = 0.0;
+    double raw_free_ms = 0.0;
+    double raw_free_ops_per_sec = 0.0;
+    double raw_free_ns_per_op = 0.0;
+    double shared_alloc_ms = 0.0;
+    double shared_alloc_ops_per_sec = 0.0;
+    double shared_alloc_ns_per_op = 0.0;
+    double shared_free_ms = 0.0;
+    double shared_free_ops_per_sec = 0.0;
+    double shared_free_ns_per_op = 0.0;
+    double gc_alloc_scaling_vs_1t = 1.0;
 };
 
-TlabBurstResult bench_tlab_mt_burst(gruagach::Collector& gc, int num_threads, double base_1t_ops) {
+TlabBurstResult bench_tlab_mt_burst(gruagach::Collector& gc, int num_threads, double base_1t_alloc_ops) {
     constexpr std::size_t kPerThread = 25000;
     const std::size_t total = static_cast<std::size_t>(num_threads) * kPerThread;
 
-    auto run_gc = [&]() {
-        const auto t0 = Clock::now();
+    auto run_gc = [&](double& alloc_ms, GcReclaimTiming& rec) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go_alloc{false};
+        std::atomic<int> alloc_done{0};
+
         std::vector<std::thread> ths;
         ths.reserve(static_cast<std::size_t>(num_threads));
         for (int t = 0; t < num_threads; ++t) {
             ths.emplace_back([&]() {
-                for (std::size_t i = 0; i < kPerThread; ++i) {
-                    auto* p = GC_NEW(SmallObj, i);
-                    do_not_optimize(p);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go_alloc.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
                 }
+                alloc_tlab_worker(kPerThread);
+                alloc_done.fetch_add(1, std::memory_order_acq_rel);
             });
         }
+        while (ready.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto a0 = Clock::now();
+        go_alloc.store(true, std::memory_order_release);
+        while (alloc_done.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto a1 = Clock::now();
         for (auto& th : ths) th.join();
+        alloc_ms = elapsed_ms(a0, a1);
+
         scrub_stack();
-        gc.collect();
-        return elapsed_ms(t0, Clock::now());
+        rec = measure_gc_reclaim(gc, total, "tlab_mt_alloc_burst");
     };
 
-    auto run_raw = [&]() {
-        const auto t0 = Clock::now();
+    auto run_raw = [&](double& alloc_ms, double& free_ms) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go_alloc{false};
+        std::atomic<int> alloc_done{0};
+        std::atomic<bool> go_free{false};
+        std::atomic<int> free_done{0};
+
         std::vector<std::thread> ths;
         ths.reserve(static_cast<std::size_t>(num_threads));
         for (int t = 0; t < num_threads; ++t) {
             ths.emplace_back([&]() {
                 std::vector<SmallObj*> v;
                 v.reserve(kPerThread);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go_alloc.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
                 for (std::size_t i = 0; i < kPerThread; ++i) {
                     v.push_back(new SmallObj(i));
+                }
+                do_not_optimize(v.data());
+                alloc_done.fetch_add(1, std::memory_order_acq_rel);
+
+                while (!go_free.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
                 }
                 for (auto* p : v) {
                     do_not_optimize(p);
                     delete p;
                 }
+                free_done.fetch_add(1, std::memory_order_acq_rel);
             });
         }
+        while (ready.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto a0 = Clock::now();
+        go_alloc.store(true, std::memory_order_release);
+        while (alloc_done.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto a1 = Clock::now();
+        const auto f0 = Clock::now();
+        go_free.store(true, std::memory_order_release);
+        while (free_done.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto f1 = Clock::now();
         for (auto& th : ths) th.join();
-        return elapsed_ms(t0, Clock::now());
+        alloc_ms = elapsed_ms(a0, a1);
+        free_ms = elapsed_ms(f0, f1);
     };
 
-    auto run_shared = [&]() {
-        const auto t0 = Clock::now();
+    auto run_shared = [&](double& alloc_ms, double& free_ms) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go_alloc{false};
+        std::atomic<int> alloc_done{0};
+        std::atomic<bool> go_free{false};
+        std::atomic<int> free_done{0};
+
         std::vector<std::thread> ths;
         ths.reserve(static_cast<std::size_t>(num_threads));
         for (int t = 0; t < num_threads; ++t) {
             ths.emplace_back([&]() {
                 std::vector<std::shared_ptr<SmallObj>> v;
                 v.reserve(kPerThread);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go_alloc.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
                 for (std::size_t i = 0; i < kPerThread; ++i) {
                     v.push_back(std::make_shared<SmallObj>(i));
                 }
                 do_not_optimize(v.data());
+                alloc_done.fetch_add(1, std::memory_order_acq_rel);
+
+                while (!go_free.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                v.clear();
+                free_done.fetch_add(1, std::memory_order_acq_rel);
             });
         }
+        while (ready.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto a0 = Clock::now();
+        go_alloc.store(true, std::memory_order_release);
+        while (alloc_done.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto a1 = Clock::now();
+        const auto f0 = Clock::now();
+        go_free.store(true, std::memory_order_release);
+        while (free_done.load(std::memory_order_acquire) < num_threads) {
+            std::this_thread::yield();
+        }
+        const auto f1 = Clock::now();
         for (auto& th : ths) th.join();
-        return elapsed_ms(t0, Clock::now());
+        alloc_ms = elapsed_ms(a0, a1);
+        free_ms = elapsed_ms(f0, f1);
     };
 
     // Warmup
-    (void)run_gc();
-    (void)run_raw();
-    (void)run_shared();
+    {
+        double a = 0.0, f = 0.0;
+        GcReclaimTiming rec{};
+        run_gc(a, rec);
+        run_raw(a, f);
+        run_shared(a, f);
+    }
 
     constexpr int kRounds = 3;
-    double gc_ms = 0.0, raw_ms = 0.0, sh_ms = 0.0;
+    double ga = 0.0, gf = 0.0, gstw = 0.0, gdel = 0.0;
+    double ra = 0.0, rf = 0.0, sa = 0.0, sf = 0.0;
     for (int r = 0; r < kRounds; ++r) {
-        gc_ms += run_gc();
-        raw_ms += run_raw();
-        sh_ms += run_shared();
-    }
-    gc_ms /= kRounds;
-    raw_ms /= kRounds;
-    sh_ms /= kRounds;
+        double a = 0.0, f = 0.0;
+        GcReclaimTiming rec{};
+        run_gc(a, rec);
+        ga += a;
+        gf += rec.free_ms;
+        gstw += rec.stw_us;
+        gdel += rec.delete_dispatch_ms;
 
-    TlabBurstResult res{};
-    res.threads = num_threads;
-    res.total_objects = total;
-    res.gc_ops_per_sec = static_cast<double>(total) / (gc_ms / 1000.0);
-    res.gc_ns_per_op = (gc_ms * 1e6) / static_cast<double>(total);
-    res.raw_ops_per_sec = static_cast<double>(total) / (raw_ms / 1000.0);
-    res.raw_ns_per_op = (raw_ms * 1e6) / static_cast<double>(total);
-    res.shared_ops_per_sec = static_cast<double>(total) / (sh_ms / 1000.0);
-    res.shared_ns_per_op = (sh_ms * 1e6) / static_cast<double>(total);
-    res.gc_scaling_vs_1t = base_1t_ops > 0.0 ? res.gc_ops_per_sec / base_1t_ops : 1.0;
-    return res;
+        run_raw(a, f);
+        ra += a;
+        rf += f;
+
+        run_shared(a, f);
+        sa += a;
+        sf += f;
+    }
+    ga /= kRounds;
+    gf /= kRounds;
+    gstw /= kRounds;
+    gdel /= kRounds;
+    ra /= kRounds;
+    rf /= kRounds;
+    sa /= kRounds;
+    sf /= kRounds;
+
+    const double n = static_cast<double>(total);
+    const double gc_alloc_ops = ga > 0.0 ? n / (ga / 1000.0) : 0.0;
+    return TlabBurstResult{
+        .threads = num_threads,
+        .total_objects = total,
+        .gc_alloc_ms = ga,
+        .gc_alloc_ops_per_sec = gc_alloc_ops,
+        .gc_alloc_ns_per_op = (ga * 1e6) / n,
+        .gc_free_ms = gf,
+        .gc_free_ops_per_sec = gf > 0.0 ? n / (gf / 1000.0) : 0.0,
+        .gc_free_ns_per_op = (gf * 1e6) / n,
+        .gc_stw_us = gstw,
+        .gc_delete_ms = gdel,
+        .raw_alloc_ms = ra,
+        .raw_alloc_ops_per_sec = ra > 0.0 ? n / (ra / 1000.0) : 0.0,
+        .raw_alloc_ns_per_op = (ra * 1e6) / n,
+        .raw_free_ms = rf,
+        .raw_free_ops_per_sec = rf > 0.0 ? n / (rf / 1000.0) : 0.0,
+        .raw_free_ns_per_op = (rf * 1e6) / n,
+        .shared_alloc_ms = sa,
+        .shared_alloc_ops_per_sec = sa > 0.0 ? n / (sa / 1000.0) : 0.0,
+        .shared_alloc_ns_per_op = (sa * 1e6) / n,
+        .shared_free_ms = sf,
+        .shared_free_ops_per_sec = sf > 0.0 ? n / (sf / 1000.0) : 0.0,
+        .shared_free_ns_per_op = (sf * 1e6) / n,
+        .gc_alloc_scaling_vs_1t = base_1t_alloc_ops > 0.0 ? gc_alloc_ops / base_1t_alloc_ops : 1.0,
+    };
 }
 
 template <std::size_t PayloadBytes>
@@ -777,8 +1075,12 @@ struct SizedMixNode {
 
 struct MixedWorkloadResult {
     std::size_t total_objects = 0;
-    double avg_ms = 0.0;
-    double ops_per_sec = 0.0;
+    double alloc_ms = 0.0;
+    double alloc_ops_per_sec = 0.0;
+    double free_ms = 0.0;
+    double free_ops_per_sec = 0.0;
+    double delete_dispatch_ms = 0.0;
+    double total_ms = 0.0;
     double stw_p50_us = 0.0;
     std::size_t bytes_reclaimed = 0;
 };
@@ -814,29 +1116,39 @@ MixedWorkloadResult bench_mixed_size_workload(gruagach::Collector& gc) {
     // Warmup
     alloc_mixed_batch();
     scrub_stack();
-    (void)gc.collect();
+    (void)measure_gc_reclaim(gc, kObjects, "mixed warmup");
 
-    double total_ms = 0.0;
+    double sum_alloc = 0.0;
+    double sum_free = 0.0;
+    double sum_del = 0.0;
     std::vector<double> stws;
     std::size_t bytes = 0;
     for (int r = 0; r < kRounds; ++r) {
-        const auto t0 = Clock::now();
+        const auto a0 = Clock::now();
         alloc_mixed_batch();
+        const auto a1 = Clock::now();
         scrub_stack();
-        const auto st = gc.collect();
-        const auto t1 = Clock::now();
-        total_ms += elapsed_ms(t0, t1);
-        stws.push_back(static_cast<double>(st.stw_pause_us));
-        bytes = st.bytes_reclaimed;
+        const auto rec = measure_gc_reclaim(gc, kObjects, "mixed_size_workload");
+        sum_alloc += elapsed_ms(a0, a1);
+        sum_free += rec.free_ms;
+        sum_del += rec.delete_dispatch_ms;
+        stws.push_back(rec.stw_us);
+        bytes = rec.bytes_reclaimed;
     }
 
-    MixedWorkloadResult res{};
-    res.total_objects = kObjects;
-    res.avg_ms = total_ms / kRounds;
-    res.ops_per_sec = static_cast<double>(kObjects) / (res.avg_ms / 1000.0);
-    res.stw_p50_us = percentile(stws, 0.50);
-    res.bytes_reclaimed = bytes;
-    return res;
+    const double alloc_ms = sum_alloc / kRounds;
+    const double free_ms = sum_free / kRounds;
+    return MixedWorkloadResult{
+        .total_objects = kObjects,
+        .alloc_ms = alloc_ms,
+        .alloc_ops_per_sec = static_cast<double>(kObjects) / (alloc_ms / 1000.0),
+        .free_ms = free_ms,
+        .free_ops_per_sec = static_cast<double>(kObjects) / (free_ms / 1000.0),
+        .delete_dispatch_ms = sum_del / kRounds,
+        .total_ms = alloc_ms + free_ms,
+        .stw_p50_us = percentile(stws, 0.50),
+        .bytes_reclaimed = bytes,
+    };
 }
 
 void write_json(const std::string& path,
@@ -866,23 +1178,31 @@ void write_json(const std::string& path,
     out << "    \"hw_threads\": " << std::thread::hardware_concurrency() << "\n";
     out << "  },\n";
 
+    auto emit_alloc = [&](const AllocResult& r, bool comma) {
+        out << "    {\"label\": \"" << r.label << "\", \"objects\": " << r.objects
+            << ", \"alloc_ms\": " << r.alloc_ms
+            << ", \"alloc_ops_per_sec\": " << r.alloc_ops_per_sec
+            << ", \"alloc_ns_per_op\": " << r.alloc_ns_per_op
+            << ", \"free_ms\": " << r.free_ms
+            << ", \"free_ops_per_sec\": " << r.free_ops_per_sec
+            << ", \"free_ns_per_op\": " << r.free_ns_per_op
+            << ", \"total_ms\": " << r.total_ms
+            << ", \"total_ops_per_sec\": " << r.total_ops_per_sec
+            << ", \"total_ns_per_op\": " << r.total_ns_per_op
+            << ", \"stw_us\": " << r.stw_us
+            << ", \"delete_dispatch_ms\": " << r.delete_dispatch_ms << "}"
+            << (comma ? "," : "") << "\n";
+    };
+
     out << "  \"alloc_small\": [\n";
     for (std::size_t i = 0; i < small_alloc.size(); ++i) {
-        const auto& r = small_alloc[i];
-        out << "    {\"label\": \"" << r.label << "\", \"objects\": " << r.objects
-            << ", \"avg_ms\": " << r.avg_ms << ", \"ops_per_sec\": " << r.ops_per_sec
-            << ", \"ns_per_op\": " << r.ns_per_op << "}"
-            << (i + 1 < small_alloc.size() ? "," : "") << "\n";
+        emit_alloc(small_alloc[i], i + 1 < small_alloc.size());
     }
     out << "  ],\n";
 
     out << "  \"alloc_large\": [\n";
     for (std::size_t i = 0; i < large_alloc.size(); ++i) {
-        const auto& r = large_alloc[i];
-        out << "    {\"label\": \"" << r.label << "\", \"objects\": " << r.objects
-            << ", \"avg_ms\": " << r.avg_ms << ", \"ops_per_sec\": " << r.ops_per_sec
-            << ", \"ns_per_op\": " << r.ns_per_op << "}"
-            << (i + 1 < large_alloc.size() ? "," : "") << "\n";
+        emit_alloc(large_alloc[i], i + 1 < large_alloc.size());
     }
     out << "  ],\n";
 
@@ -940,8 +1260,13 @@ void write_json(const std::string& path,
 
     out << "  \"cyclic_reclamation\": {\n";
     out << "    \"nodes\": " << cyclic.nodes << ",\n";
-    out << "    \"avg_ms\": " << cyclic.avg_ms << ",\n";
-    out << "    \"objs_per_sec\": " << cyclic.objs_per_sec << ",\n";
+    out << "    \"alloc_ms\": " << cyclic.alloc_ms << ",\n";
+    out << "    \"alloc_objs_per_sec\": " << cyclic.alloc_objs_per_sec << ",\n";
+    out << "    \"free_ms\": " << cyclic.free_ms << ",\n";
+    out << "    \"free_objs_per_sec\": " << cyclic.free_objs_per_sec << ",\n";
+    out << "    \"stw_p50_us\": " << cyclic.stw_p50_us << ",\n";
+    out << "    \"delete_dispatch_ms\": " << cyclic.delete_dispatch_ms << ",\n";
+    out << "    \"total_ms\": " << cyclic.total_ms << ",\n";
     out << "    \"bytes_reclaimed\": " << cyclic.bytes_reclaimed << "\n";
     out << "  },\n";
 
@@ -965,21 +1290,39 @@ void write_json(const std::string& path,
         const auto& r = tlab_burst[i];
         out << "    {\"threads\": " << r.threads
             << ", \"total_objects\": " << r.total_objects
-            << ", \"gc_ops_per_sec\": " << r.gc_ops_per_sec
-            << ", \"gc_ns_per_op\": " << r.gc_ns_per_op
-            << ", \"raw_ops_per_sec\": " << r.raw_ops_per_sec
-            << ", \"raw_ns_per_op\": " << r.raw_ns_per_op
-            << ", \"shared_ops_per_sec\": " << r.shared_ops_per_sec
-            << ", \"shared_ns_per_op\": " << r.shared_ns_per_op
-            << ", \"gc_scaling_vs_1t\": " << r.gc_scaling_vs_1t << "}"
+            << ", \"gc_alloc_ms\": " << r.gc_alloc_ms
+            << ", \"gc_alloc_ops_per_sec\": " << r.gc_alloc_ops_per_sec
+            << ", \"gc_alloc_ns_per_op\": " << r.gc_alloc_ns_per_op
+            << ", \"gc_free_ms\": " << r.gc_free_ms
+            << ", \"gc_free_ops_per_sec\": " << r.gc_free_ops_per_sec
+            << ", \"gc_free_ns_per_op\": " << r.gc_free_ns_per_op
+            << ", \"gc_stw_us\": " << r.gc_stw_us
+            << ", \"gc_delete_ms\": " << r.gc_delete_ms
+            << ", \"raw_alloc_ms\": " << r.raw_alloc_ms
+            << ", \"raw_alloc_ops_per_sec\": " << r.raw_alloc_ops_per_sec
+            << ", \"raw_alloc_ns_per_op\": " << r.raw_alloc_ns_per_op
+            << ", \"raw_free_ms\": " << r.raw_free_ms
+            << ", \"raw_free_ops_per_sec\": " << r.raw_free_ops_per_sec
+            << ", \"raw_free_ns_per_op\": " << r.raw_free_ns_per_op
+            << ", \"shared_alloc_ms\": " << r.shared_alloc_ms
+            << ", \"shared_alloc_ops_per_sec\": " << r.shared_alloc_ops_per_sec
+            << ", \"shared_alloc_ns_per_op\": " << r.shared_alloc_ns_per_op
+            << ", \"shared_free_ms\": " << r.shared_free_ms
+            << ", \"shared_free_ops_per_sec\": " << r.shared_free_ops_per_sec
+            << ", \"shared_free_ns_per_op\": " << r.shared_free_ns_per_op
+            << ", \"gc_alloc_scaling_vs_1t\": " << r.gc_alloc_scaling_vs_1t << "}"
             << (i + 1 < tlab_burst.size() ? "," : "") << "\n";
     }
     out << "  ],\n";
 
     out << "  \"mixed_size_workload\": {\n";
     out << "    \"total_objects\": " << mixed.total_objects << ",\n";
-    out << "    \"avg_ms\": " << mixed.avg_ms << ",\n";
-    out << "    \"ops_per_sec\": " << mixed.ops_per_sec << ",\n";
+    out << "    \"alloc_ms\": " << mixed.alloc_ms << ",\n";
+    out << "    \"alloc_ops_per_sec\": " << mixed.alloc_ops_per_sec << ",\n";
+    out << "    \"free_ms\": " << mixed.free_ms << ",\n";
+    out << "    \"free_ops_per_sec\": " << mixed.free_ops_per_sec << ",\n";
+    out << "    \"delete_dispatch_ms\": " << mixed.delete_dispatch_ms << ",\n";
+    out << "    \"total_ms\": " << mixed.total_ms << ",\n";
     out << "    \"stw_p50_us\": " << mixed.stw_p50_us << ",\n";
     out << "    \"bytes_reclaimed\": " << mixed.bytes_reclaimed << "\n";
     out << "  }\n";
@@ -1004,17 +1347,19 @@ int main(int argc, char** argv) {
     auto& gc = gruagach::Collector::instance();
 
     const auto small_alloc = bench_alloc_small(gc);
-    std::printf("\n[1] Small Allocation (50,000 x 64B):\n");
+    std::printf("\n[1] Small Allocation (50,000 x 64B, Alloc vs Free/Async Reclaim):\n");
     for (const auto& r : small_alloc) {
-        std::printf("  %-22s %8.2f ms | %12.0f ops/s | %8.1f ns/op\n",
-                    r.label.c_str(), r.avg_ms, r.ops_per_sec, r.ns_per_op);
+        std::printf("  %-22s alloc=%6.1f ns (%10.0f/s) | free=%6.1f ns (%5.2f ms, stw=%5.1f us, del=%4.2f ms) | total=%6.1f ns\n",
+                    r.label.c_str(), r.alloc_ns_per_op, r.alloc_ops_per_sec,
+                    r.free_ns_per_op, r.free_ms, r.stw_us, r.delete_dispatch_ms, r.total_ns_per_op);
     }
 
     const auto large_alloc = bench_alloc_large(gc);
-    std::printf("\n[2] Large Allocation (256 x 32KB):\n");
+    std::printf("\n[2] Large Allocation (256 x 32KB, Alloc vs Free/Async Reclaim):\n");
     for (const auto& r : large_alloc) {
-        std::printf("  %-22s %8.2f ms | %12.0f ops/s | %8.1f ns/op\n",
-                    r.label.c_str(), r.avg_ms, r.ops_per_sec, r.ns_per_op);
+        std::printf("  %-22s alloc=%5.2f ms (%9.0f/s) | free=%5.2f ms (stw=%5.1f us, del=%4.2f ms) | total=%5.2f ms\n",
+                    r.label.c_str(), r.alloc_ms, r.alloc_ops_per_sec,
+                    r.free_ms, r.stw_us, r.delete_dispatch_ms, r.total_ms);
     }
 
     const auto stack1 = bench_stack_contention(1);
@@ -1052,8 +1397,11 @@ int main(int argc, char** argv) {
 
     const auto cyclic = bench_cyclic_reclamation(gc);
     std::printf("\n[7] Cyclic Graph Reclamation (10,000 nodes x 3 vector edges):\n");
-    std::printf("  avg=%6.2f ms | %10.0f obj/s | reclaimed=%zu bytes (shared_ptr leaks 100%%)\n",
-                cyclic.avg_ms, cyclic.objs_per_sec, cyclic.bytes_reclaimed);
+    std::printf("  alloc=%5.2f ms (%10.0f obj/s) | free=%5.2f ms (%10.0f obj/s, stw=%5.1f us, del=%4.2f ms) | total=%5.2f ms | reclaimed=%zu bytes\n",
+                cyclic.alloc_ms, cyclic.alloc_objs_per_sec,
+                cyclic.free_ms, cyclic.free_objs_per_sec,
+                cyclic.stw_p50_us, cyclic.delete_dispatch_ms,
+                cyclic.total_ms, cyclic.bytes_reclaimed);
 
     std::vector<StackRealisticResult> stack_realistic;
     std::printf("\n[8] TreiberStack vs MutexStack (realistic ~100ns work + fairness):\n");
@@ -1066,24 +1414,30 @@ int main(int argc, char** argv) {
     }
 
     std::vector<TlabBurstResult> tlab_burst;
-    std::printf("\n[9] TLAB Multithreaded Alloc Burst (25,000 x 64B per thread):\n");
-    double base_1t_ops = 0.0;
+    std::printf("\n[9] TLAB Multithreaded Alloc Burst (25,000 x 64B per thread, Alloc vs Free):\n");
+    double base_1t_alloc_ops = 0.0;
     for (int nt : {1, 2, 4, 8}) {
-        auto r = bench_tlab_mt_burst(gc, nt, base_1t_ops);
+        auto r = bench_tlab_mt_burst(gc, nt, base_1t_alloc_ops);
         if (nt == 1) {
-            base_1t_ops = r.gc_ops_per_sec;
-            r.gc_scaling_vs_1t = 1.0;
+            base_1t_alloc_ops = r.gc_alloc_ops_per_sec;
+            r.gc_alloc_scaling_vs_1t = 1.0;
         }
-        std::printf("  %dT: GC %10.0f ops/s (%5.1f ns, %.2fx) | raw %10.0f ops/s | shared %10.0f ops/s\n",
-                    r.threads, r.gc_ops_per_sec, r.gc_ns_per_op, r.gc_scaling_vs_1t,
-                    r.raw_ops_per_sec, r.shared_ops_per_sec);
+        std::printf("  %dT ALLOC: GC %11.0f/s (%5.1f ns, %.2fx) | raw %11.0f/s (%5.1f ns) | shared %11.0f/s (%5.1f ns)\n",
+                    r.threads, r.gc_alloc_ops_per_sec, r.gc_alloc_ns_per_op, r.gc_alloc_scaling_vs_1t,
+                    r.raw_alloc_ops_per_sec, r.raw_alloc_ns_per_op,
+                    r.shared_alloc_ops_per_sec, r.shared_alloc_ns_per_op);
+        std::printf("  %dT FREE : GC %5.2f ms (stw=%5.1f us, del=%4.2f ms) | raw %5.2f ms | shared %5.2f ms\n",
+                    r.threads, r.gc_free_ms, r.gc_stw_us, r.gc_delete_ms, r.raw_free_ms, r.shared_free_ms);
         tlab_burst.push_back(r);
     }
 
     const auto mixed = bench_mixed_size_workload(gc);
     std::printf("\n[10] Mixed-Size GC Workload (10,032 objs: 32B..8KB + 32x32KB):\n");
-    std::printf("  avg=%6.2f ms | %10.0f obj/s | STW p50=%6.1f us | reclaimed=%zu bytes\n",
-                mixed.avg_ms, mixed.ops_per_sec, mixed.stw_p50_us, mixed.bytes_reclaimed);
+    std::printf("  alloc=%5.2f ms (%10.0f obj/s) | free=%5.2f ms (%10.0f obj/s, stw=%5.1f us, del=%4.2f ms) | total=%5.2f ms | reclaimed=%zu bytes\n",
+                mixed.alloc_ms, mixed.alloc_ops_per_sec,
+                mixed.free_ms, mixed.free_ops_per_sec,
+                mixed.stw_p50_us, mixed.delete_dispatch_ms,
+                mixed.total_ms, mixed.bytes_reclaimed);
 
     if (!json_path.empty()) {
         write_json(json_path, small_alloc, large_alloc, stack1, stack4,

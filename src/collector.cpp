@@ -228,11 +228,12 @@ void Collector::configure(const CollectorConfig& config) noexcept {
 void* Collector::allocate(std::size_t size,
                           std::size_t alignment,
                           const TypeDescriptor* desc) noexcept {
-    AllocHeader* hdr = allocator_.allocate(size, alignment, desc);
+    std::uint32_t shard = 0;
+    AllocHeader* hdr = allocator_.allocate(size, alignment, desc, &shard);
     if (hdr == nullptr) {
         return nullptr;
     }
-    intake_stack_.push(hdr);
+    intake_shards_[shard & (kNumIntakeShards - 1)].stack.push(hdr);
     return hdr->payload;
 }
 
@@ -326,8 +327,11 @@ Collector::ForkCycle Collector::start_fork_cycle() noexcept {
     const std::uint64_t stw_start = now_us();
     prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
 
-    // Atomically detach all allocations made up to the STW instant.
-    AllocHeader* adopted = intake_stack_.take_all();
+    // Atomically detach all allocations made up to the STW instant across shards.
+    AllocHeader* adopted_shards[kNumIntakeShards]{};
+    for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+        adopted_shards[i] = intake_shards_[i].stack.take_all();
+    }
 
     const pid_t pid = fork_snapshot_process();
     if (pid == 0) {
@@ -336,7 +340,7 @@ Collector::ForkCycle Collector::start_fork_cycle() noexcept {
         __gcov_reset();
 #endif
         close(pipe_fd[0]);
-        run_child_collector(pipe_fd[1], adopted);
+        run_child_collector(pipe_fd[1], adopted_shards, kNumIntakeShards);
         child_exit(0);
     }
 
@@ -348,12 +352,16 @@ Collector::ForkCycle Collector::start_fork_cycle() noexcept {
     if (pid < 0) {
         close(pipe_fd[0]);
         // Re-adopt so allocations are never lost on fork failure.
-        splice_adopted_locked(adopted);
+        for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+            splice_adopted_locked(adopted_shards[i]);
+        }
         return cycle;
     }
 
     // Splice adopted objects into coordinator-owned tracked list.
-    splice_adopted_locked(adopted);
+    for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+        splice_adopted_locked(adopted_shards[i]);
+    }
 
     cycle.pid = pid;
     cycle.read_fd = pipe_fd[0];
@@ -361,16 +369,20 @@ Collector::ForkCycle Collector::start_fork_cycle() noexcept {
     return cycle;
 }
 
-void Collector::run_child_collector(int write_fd, AllocHeader* adopted) const noexcept {
+void Collector::run_child_collector(int write_fd,
+                                    AllocHeader* const* adopted_shards,
+                                    std::size_t shard_count) const noexcept {
     std::size_t total = 0;
     for (AllocHeader* h = track_head_; h != nullptr; h = h->track_next) {
         if (is_active_header(h)) {
             ++total;
         }
     }
-    for (AllocHeader* h = adopted; h != nullptr; h = h->intake_next) {
-        if (is_active_header(h)) {
-            ++total;
+    for (std::size_t s = 0; s < shard_count; ++s) {
+        for (AllocHeader* h = adopted_shards[s]; h != nullptr; h = h->intake_next) {
+            if (is_active_header(h)) {
+                ++total;
+            }
         }
     }
 
@@ -410,8 +422,10 @@ void Collector::run_child_collector(int write_fd, AllocHeader* adopted) const no
     for (AllocHeader* h = track_head_; h != nullptr; h = h->track_next) {
         record(h);
     }
-    for (AllocHeader* h = adopted; h != nullptr; h = h->intake_next) {
-        record(h);
+    for (std::size_t s = 0; s < shard_count; ++s) {
+        for (AllocHeader* h = adopted_shards[s]; h != nullptr; h = h->intake_next) {
+            record(h);
+        }
     }
     ctx.count = idx;
 

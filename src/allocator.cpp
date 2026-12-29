@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstring>
 #include <new>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -13,13 +14,108 @@
 
 namespace gruagach {
 
+struct ThreadSlabCache {
+    SlabAllocator* owner = nullptr;
+    std::uint32_t owner_slot = SlabAllocator::kInvalidSlot;
+    std::uint64_t owner_gen = 0;
+    std::uint32_t shard_idx = 0;
+
+    SlabAllocator::DirectStatSlot* stat_slot = nullptr;
+    std::int64_t local_bytes = 0;
+    std::int64_t local_count = 0;
+
+    std::array<AllocHeader*, SlabAllocator::kNumSizeClasses> heads{};
+    std::array<std::uint16_t, SlabAllocator::kNumSizeClasses> counts{};
+
+    void reset_local() noexcept {
+        heads.fill(nullptr);
+        counts.fill(0);
+        owner = nullptr;
+        owner_slot = SlabAllocator::kInvalidSlot;
+        owner_gen = 0;
+        stat_slot = nullptr;
+        local_bytes = 0;
+        local_count = 0;
+    }
+
+    void flush_to_owner() noexcept;
+};
+
 namespace {
 
 constexpr std::size_t kMaxAllocatorSlots = 64;
 
 std::array<std::atomic<SlabAllocator*>, kMaxAllocatorSlots> g_alloc_slots{};
 std::array<std::atomic<std::uint64_t>, kMaxAllocatorSlots> g_alloc_gens{};
-std::atomic<std::uint32_t> g_next_stripe{0};
+std::atomic<std::uint32_t> g_next_shard{0};
+
+pthread_once_t g_tlab_key_once = PTHREAD_ONCE_INIT;
+pthread_key_t g_tlab_key{};
+std::atomic<bool> g_tlab_key_ready{false};
+
+#if !defined(__APPLE__)
+// Trivial POD thread_local pointer compiles to 3-instruction ELF local-exec TLS
+// with zero __tls_guard overhead. Cleanup still runs via pthread_key_t destructor.
+thread_local ThreadSlabCache* t_tlab_ptr = nullptr;
+#endif
+
+void tlab_thread_exit(void* ptr) noexcept {
+#if !defined(__APPLE__)
+    t_tlab_ptr = nullptr;
+#endif
+    auto* tlab = static_cast<ThreadSlabCache*>(ptr);
+    if (tlab != nullptr) {
+        tlab->flush_to_owner();
+        delete tlab;
+    }
+}
+
+void init_tlab_key() noexcept {
+    if (pthread_key_create(&g_tlab_key, tlab_thread_exit) == 0) {
+        g_tlab_key_ready.store(true, std::memory_order_release);
+    }
+}
+
+[[gnu::noinline]] ThreadSlabCache* create_tlab_slow() noexcept {
+    pthread_once(&g_tlab_key_once, init_tlab_key);
+    if (!g_tlab_key_ready.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    if (auto* existing = static_cast<ThreadSlabCache*>(pthread_getspecific(g_tlab_key))) {
+#if !defined(__APPLE__)
+        t_tlab_ptr = existing;
+#endif
+        return existing;
+    }
+    auto* tlab = new (std::nothrow) ThreadSlabCache{};
+    if (tlab == nullptr) {
+        return nullptr;
+    }
+    tlab->shard_idx = g_next_shard.fetch_add(1, std::memory_order_relaxed);
+    pthread_setspecific(g_tlab_key, tlab);
+#if !defined(__APPLE__)
+    t_tlab_ptr = tlab;
+#endif
+    return tlab;
+}
+
+inline ThreadSlabCache* get_tlab_if_exists() noexcept {
+#if !defined(__APPLE__)
+    return t_tlab_ptr;
+#else
+    if (!g_tlab_key_ready.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    return static_cast<ThreadSlabCache*>(pthread_getspecific(g_tlab_key));
+#endif
+}
+
+inline ThreadSlabCache* get_tlab() noexcept {
+    if (auto* tlab = get_tlab_if_exists(); tlab != nullptr) {
+        return tlab;
+    }
+    return create_tlab_slow();
+}
 
 std::uint32_t register_allocator(SlabAllocator* self, std::uint64_t& out_gen) noexcept {
     for (std::uint32_t i = 0; i < kMaxAllocatorSlots; ++i) {
@@ -67,36 +163,6 @@ std::uint16_t count_batch_slots(AllocHeader* head) noexcept {
     return n;
 }
 
-struct ThreadSlabCache {
-    SlabAllocator* owner = nullptr;
-    std::uint32_t owner_slot = SlabAllocator::kInvalidSlot;
-    std::uint64_t owner_gen = 0;
-    std::uint32_t stripe_idx = 0;
-
-    std::array<AllocHeader*, SlabAllocator::kNumSizeClasses> heads{};
-    std::array<std::uint16_t, SlabAllocator::kNumSizeClasses> counts{};
-
-    ThreadSlabCache() noexcept
-        : stripe_idx(g_next_stripe.fetch_add(1, std::memory_order_relaxed) %
-                     static_cast<std::uint32_t>(SlabAllocator::kNumStatStripes)) {}
-
-    ~ThreadSlabCache() noexcept {
-        flush_to_owner();
-    }
-
-    void reset_local() noexcept {
-        heads.fill(nullptr);
-        counts.fill(0);
-        owner = nullptr;
-        owner_slot = SlabAllocator::kInvalidSlot;
-        owner_gen = 0;
-    }
-
-    void flush_to_owner() noexcept;
-};
-
-thread_local ThreadSlabCache t_tlab;
-
 }  // namespace
 
 void ThreadSlabCache::flush_to_owner() noexcept {
@@ -108,11 +174,7 @@ void ThreadSlabCache::flush_to_owner() noexcept {
         g_alloc_slots[owner_slot].load(std::memory_order_acquire) == owner &&
         g_alloc_gens[owner_slot].load(std::memory_order_acquire) == owner_gen;
     if (still_alive) {
-        // Publish each non-empty class back as a single central batch transfer.
-        // We invoke the member through owner's public flush helper via friendless
-        // direct access inside SlabAllocator::flush_thread_cache; here we simply
-        // delegate via a static call below.
-        owner->flush_thread_cache();
+        owner->detach_tlab(this);
         return;
     }
     reset_local();
@@ -123,7 +185,10 @@ SlabAllocator::SlabAllocator() noexcept {
 }
 
 SlabAllocator::~SlabAllocator() noexcept {
-    flush_thread_cache();
+    if (auto* tlab = get_tlab_if_exists();
+        tlab != nullptr && tlab->owner == this && tlab->owner_gen == generation_) {
+        detach_tlab(tlab);
+    }
     unregister_allocator(slot_idx_, this);
 
     SlabChunk* chunk = chunks_.take_all();
@@ -135,32 +200,95 @@ SlabAllocator::~SlabAllocator() noexcept {
     }
 }
 
-void SlabAllocator::flush_thread_cache() noexcept {
-    if (t_tlab.owner != this || t_tlab.owner_gen != generation_) {
+SlabAllocator::DirectStatSlot* SlabAllocator::claim_stat_slot() noexcept {
+    for (auto& slot : direct_stats_) {
+        bool expected = false;
+        if (slot.claimed.compare_exchange_strong(expected, true,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+void SlabAllocator::release_stat_slot(DirectStatSlot* slot,
+                                      std::int64_t bytes,
+                                      std::int64_t count) noexcept {
+    if (slot == nullptr) {
+        return;
+    }
+    if (bytes != 0) {
+        overflow_stripe_.bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    if (count != 0) {
+        overflow_stripe_.count.fetch_add(count, std::memory_order_relaxed);
+    }
+    slot->bytes.store(0, std::memory_order_relaxed);
+    slot->count.store(0, std::memory_order_relaxed);
+    slot->claimed.store(false, std::memory_order_release);
+}
+
+void SlabAllocator::bind_tlab(ThreadSlabCache* tlab) noexcept {
+    if (tlab == nullptr || slot_idx_ == kInvalidSlot) {
+        return;
+    }
+    if (tlab->owner == this && tlab->owner_gen == generation_) {
+        return;
+    }
+    tlab->flush_to_owner();
+    tlab->owner = this;
+    tlab->owner_slot = slot_idx_;
+    tlab->owner_gen = generation_;
+    tlab->stat_slot = claim_stat_slot();
+    tlab->local_bytes = 0;
+    tlab->local_count = 0;
+}
+
+void SlabAllocator::detach_tlab(ThreadSlabCache* tlab) noexcept {
+    if (tlab == nullptr || tlab->owner != this || tlab->owner_gen != generation_) {
         return;
     }
     for (std::size_t sc = 0; sc < kNumSizeClasses; ++sc) {
-        AllocHeader* head = t_tlab.heads[sc];
+        AllocHeader* head = tlab->heads[sc];
         if (head != nullptr) {
             head->batch_next = nullptr;
             central_batches_[sc].push(head);
-            t_tlab.heads[sc] = nullptr;
-            t_tlab.counts[sc] = 0;
+            tlab->heads[sc] = nullptr;
+            tlab->counts[sc] = 0;
+        }
+    }
+    release_stat_slot(tlab->stat_slot, tlab->local_bytes, tlab->local_count);
+    tlab->reset_local();
+}
+
+void SlabAllocator::flush_thread_cache() noexcept {
+    ThreadSlabCache* tlab = get_tlab_if_exists();
+    if (tlab == nullptr || tlab->owner != this || tlab->owner_gen != generation_) {
+        return;
+    }
+    for (std::size_t sc = 0; sc < kNumSizeClasses; ++sc) {
+        AllocHeader* head = tlab->heads[sc];
+        if (head != nullptr) {
+            head->batch_next = nullptr;
+            central_batches_[sc].push(head);
+            tlab->heads[sc] = nullptr;
+            tlab->counts[sc] = 0;
         }
     }
 }
 
 std::size_t SlabAllocator::bytes_allocated() const noexcept {
-    std::int64_t total = 0;
-    for (const auto& s : stat_stripes_) {
+    std::int64_t total = overflow_stripe_.bytes.load(std::memory_order_relaxed);
+    for (const auto& s : direct_stats_) {
         total += s.bytes.load(std::memory_order_relaxed);
     }
     return total > 0 ? static_cast<std::size_t>(total) : 0;
 }
 
 std::size_t SlabAllocator::alloc_count() const noexcept {
-    std::int64_t total = 0;
-    for (const auto& s : stat_stripes_) {
+    std::int64_t total = overflow_stripe_.count.load(std::memory_order_relaxed);
+    for (const auto& s : direct_stats_) {
         total += s.count.load(std::memory_order_relaxed);
     }
     return total > 0 ? static_cast<std::size_t>(total) : 0;
@@ -254,21 +382,16 @@ AllocHeader* SlabAllocator::refill_class_batch(std::uint8_t size_class,
     return first_batch;
 }
 
-AllocHeader* SlabAllocator::pop_small_slot(std::uint8_t size_class) noexcept {
-    // Rebind thread-local cache cleanly if this thread previously used another allocator.
-    if (slot_idx_ != kInvalidSlot &&
-        (t_tlab.owner != this || t_tlab.owner_gen != generation_)) {
-        t_tlab.flush_to_owner();
-        t_tlab.owner = this;
-        t_tlab.owner_slot = slot_idx_;
-        t_tlab.owner_gen = generation_;
-    }
+[[gnu::noinline]] AllocHeader* SlabAllocator::pop_small_slot_slow(ThreadSlabCache* tlab,
+                                                                   std::uint8_t size_class) noexcept {
+    bind_tlab(tlab);
 
-    // Fast path: pure thread-local pop (zero atomics, zero CAS).
-    if (slot_idx_ != kInvalidSlot && t_tlab.heads[size_class] != nullptr) {
-        AllocHeader* slot = t_tlab.heads[size_class];
-        t_tlab.heads[size_class] = slot->free_next;
-        --t_tlab.counts[size_class];
+    const bool bound = (tlab != nullptr && slot_idx_ != kInvalidSlot &&
+                        tlab->owner == this && tlab->owner_gen == generation_);
+    if (bound && tlab->heads[size_class] != nullptr) {
+        AllocHeader* slot = tlab->heads[size_class];
+        tlab->heads[size_class] = slot->free_next;
+        --tlab->counts[size_class];
         return slot;
     }
 
@@ -291,9 +414,9 @@ AllocHeader* SlabAllocator::pop_small_slot(std::uint8_t size_class) noexcept {
     AllocHeader* remainder = batch->free_next;
     const std::uint16_t rem_count = bcount > 0 ? static_cast<std::uint16_t>(bcount - 1) : 0;
 
-    if (slot_idx_ != kInvalidSlot) {
-        t_tlab.heads[size_class] = remainder;
-        t_tlab.counts[size_class] = rem_count;
+    if (bound) {
+        tlab->heads[size_class] = remainder;
+        tlab->counts[size_class] = rem_count;
     } else if (remainder != nullptr) {
         remainder->batch_next = nullptr;
         central_batches_[size_class].push(remainder);
@@ -301,38 +424,34 @@ AllocHeader* SlabAllocator::pop_small_slot(std::uint8_t size_class) noexcept {
     return slot;
 }
 
-void SlabAllocator::push_small_slot(std::uint8_t size_class, AllocHeader* hdr) noexcept {
-    if (slot_idx_ == kInvalidSlot) {
+[[gnu::noinline]] void SlabAllocator::push_small_slot_slow(ThreadSlabCache* tlab,
+                                                           std::uint8_t size_class,
+                                                           AllocHeader* hdr) noexcept {
+    if (slot_idx_ == kInvalidSlot || tlab == nullptr) {
         hdr->free_next = nullptr;
         hdr->batch_next = nullptr;
         central_batches_[size_class].push(hdr);
         return;
     }
 
-    if (t_tlab.owner != this || t_tlab.owner_gen != generation_) {
-        t_tlab.flush_to_owner();
-        t_tlab.owner = this;
-        t_tlab.owner_slot = slot_idx_;
-        t_tlab.owner_gen = generation_;
-    }
+    bind_tlab(tlab);
 
-    // Fast path: pure thread-local push (zero atomics).
-    hdr->free_next = t_tlab.heads[size_class];
-    t_tlab.heads[size_class] = hdr;
-    const std::uint16_t new_count = static_cast<std::uint16_t>(t_tlab.counts[size_class] + 1);
-    t_tlab.counts[size_class] = new_count;
+    hdr->free_next = tlab->heads[size_class];
+    tlab->heads[size_class] = hdr;
+    const std::uint16_t new_count = static_cast<std::uint16_t>(tlab->counts[size_class] + 1);
+    tlab->counts[size_class] = new_count;
 
     // Spill one batch back to central transfer cache when TLAB hits 2x batch capacity.
     const std::uint16_t batch_cap = static_cast<std::uint16_t>(kTlabBatchSizes[size_class]);
     if (new_count >= static_cast<std::uint16_t>(batch_cap * 2)) {
-        AllocHeader* spill_head = t_tlab.heads[size_class];
+        AllocHeader* spill_head = tlab->heads[size_class];
         AllocHeader* tail = spill_head;
         for (std::uint16_t i = 1; i < batch_cap && tail->free_next != nullptr; ++i) {
             tail = tail->free_next;
         }
-        t_tlab.heads[size_class] = tail->free_next;
+        tlab->heads[size_class] = tail->free_next;
         tail->free_next = nullptr;
-        t_tlab.counts[size_class] = static_cast<std::uint16_t>(new_count - batch_cap);
+        tlab->counts[size_class] = static_cast<std::uint16_t>(new_count - batch_cap);
         spill_head->batch_next = nullptr;
         central_batches_[size_class].push(spill_head);
     }
@@ -340,17 +459,34 @@ void SlabAllocator::push_small_slot(std::uint8_t size_class, AllocHeader* hdr) n
 
 AllocHeader* SlabAllocator::allocate(std::size_t size,
                                      std::size_t alignment,
-                                     const TypeDescriptor* desc) noexcept {
+                                     const TypeDescriptor* desc,
+                                     std::uint32_t* out_shard) noexcept {
     const std::size_t eff_align = effective_alignment(alignment);
     const std::size_t required = total_required_bytes(size, eff_align);
     const std::uint8_t size_class = select_size_class(required);
+
+    // Single TLS lookup per allocation (eliminates multiple emutls calls on macOS).
+    ThreadSlabCache* tlab = get_tlab();
+    if (out_shard != nullptr) {
+        *out_shard = tlab != nullptr ? tlab->shard_idx : 0u;
+    }
 
     void* block = nullptr;
     std::size_t block_size = 0;
 
     if (size_class < kNumSizeClasses) {
         block_size = kClassSizes[size_class];
-        block = pop_small_slot(size_class);
+        if (tlab != nullptr && tlab->owner == this && tlab->owner_gen == generation_) {
+            AllocHeader* slot = tlab->heads[size_class];
+            if (slot != nullptr) {
+                tlab->heads[size_class] = slot->free_next;
+                --tlab->counts[size_class];
+                block = slot;
+            }
+        }
+        if (block == nullptr) {
+            block = pop_small_slot_slow(tlab, size_class);
+        }
     } else {
         block_size = round_up_page(required);
         void* mem = mmap(nullptr, block_size, PROT_READ | PROT_WRITE,
@@ -380,7 +516,8 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
     hdr->payload_size = size;
     hdr->block_size = block_size;
     hdr->size_class = size_class;
-    hdr->state.store(static_cast<std::uint8_t>(AllocState::Active), std::memory_order_release);
+    // Relaxed: published to the collector with acq_rel via intake_shards_.push().
+    hdr->state.store(static_cast<std::uint8_t>(AllocState::Active), std::memory_order_relaxed);
     hdr->intake_next = nullptr;
     hdr->delete_next = nullptr;
     hdr->track_next = nullptr;
@@ -392,9 +529,17 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
     auto** back_ptr = reinterpret_cast<AllocHeader**>(payload_start - sizeof(AllocHeader*));
     *back_ptr = hdr;
 
-    auto& stripe = stat_stripes_[t_tlab.stripe_idx];
-    stripe.bytes.fetch_add(static_cast<std::int64_t>(block_size), std::memory_order_relaxed);
-    stripe.count.fetch_add(1, std::memory_order_relaxed);
+    if (tlab != nullptr && tlab->owner == this && tlab->owner_gen == generation_ &&
+        tlab->stat_slot != nullptr) {
+        tlab->local_bytes += static_cast<std::int64_t>(block_size);
+        tlab->local_count += 1;
+        tlab->stat_slot->bytes.store(tlab->local_bytes, std::memory_order_relaxed);
+        tlab->stat_slot->count.store(tlab->local_count, std::memory_order_relaxed);
+    } else {
+        overflow_stripe_.bytes.fetch_add(static_cast<std::int64_t>(block_size),
+                                         std::memory_order_relaxed);
+        overflow_stripe_.count.fetch_add(1, std::memory_order_relaxed);
+    }
     return hdr;
 }
 
@@ -411,12 +556,31 @@ void SlabAllocator::deallocate(AllocHeader* hdr) noexcept {
     hdr->payload = nullptr;
     hdr->state.store(static_cast<std::uint8_t>(AllocState::Freed), std::memory_order_release);
 
-    auto& stripe = stat_stripes_[t_tlab.stripe_idx];
-    stripe.bytes.fetch_sub(static_cast<std::int64_t>(block_size), std::memory_order_relaxed);
-    stripe.count.fetch_sub(1, std::memory_order_relaxed);
+    ThreadSlabCache* tlab = get_tlab();
+    const bool bound = (tlab != nullptr && tlab->owner == this && tlab->owner_gen == generation_);
+    if (bound && tlab->stat_slot != nullptr) {
+        tlab->local_bytes -= static_cast<std::int64_t>(block_size);
+        tlab->local_count -= 1;
+        tlab->stat_slot->bytes.store(tlab->local_bytes, std::memory_order_relaxed);
+        tlab->stat_slot->count.store(tlab->local_count, std::memory_order_relaxed);
+    } else {
+        overflow_stripe_.bytes.fetch_sub(static_cast<std::int64_t>(block_size),
+                                         std::memory_order_relaxed);
+        overflow_stripe_.count.fetch_sub(1, std::memory_order_relaxed);
+    }
 
     if (size_class < kNumSizeClasses) {
-        push_small_slot(size_class, hdr);
+        if (bound) {
+            const std::uint16_t batch_cap = static_cast<std::uint16_t>(kTlabBatchSizes[size_class]);
+            const std::uint16_t cur_count = tlab->counts[size_class];
+            if (cur_count + 1 < static_cast<std::uint16_t>(batch_cap * 2)) {
+                hdr->free_next = tlab->heads[size_class];
+                tlab->heads[size_class] = hdr;
+                tlab->counts[size_class] = static_cast<std::uint16_t>(cur_count + 1);
+                return;
+            }
+        }
+        push_small_slot_slow(tlab, size_class, hdr);
     } else {
         munmap(hdr, block_size);
     }

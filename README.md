@@ -20,7 +20,7 @@
   - Placement `operator delete` marks failed constructions `Aborted` so destructors never run for throwing constructors.
 - **Lock-Free Allocator, TLABs & Queues (`include/gruagach/treiber_stack.hpp`, `include/gruagach/allocator.hpp`)**:
   - Uses a 64-bit tagged-pointer intrusive `TreiberStack` (48-bit pointer + 16-bit ABA generation counter) because 128-bit `std::atomic` is not lock-free on GCC 16 ARM64, with stack-local jittered exponential CAS backoff (`isb` on ARM64, `pause` on x86_64) invoked only on CAS failure.
-  - `mmap`-backed `SlabAllocator` with **per-thread slab caches (TLABs)** for zero-atomic small-object fast paths, central batch-transfer `TreiberStack` lists (`batch_next`), cache-line-striped stats (`16` stripes), automatic flush on thread exit and `process_deletes()`, and safe allocator-slot rebinding across multiple instances.
+  - `mmap`-backed `SlabAllocator` with **per-thread slab caches (TLABs)** using fast TLS (`pthread_key_t` on macOS to avoid `___emutls_get_address`; trivial POD `thread_local*` on Linux), **exclusive per-thread stat slots** (zero RMW atomics on fast-path alloc/free), **16 sharded `intake_shards_`** (eliminating single-head CAS contention), central batch-transfer `TreiberStack` lists (`batch_next`), automatic flush on thread exit and `process_deletes()`, and safe allocator-slot rebinding across multiple instances.
 - **Quick Thread Snapshots & Forked Tracing (`include/gruagach/thread_snapshot.hpp`, `src/collector.cpp`)**:
   - **macOS**: resolves `libpthread` stack bounds *before* calling `thread_suspend`, snapshots thread register states via `thread_get_state` (and `setjmp` for the calling thread with `self_sp_floor` above `run_child_collector`), detaches `intake_stack_`, calls `fork()`, and immediately calls `thread_resume()`.
   - **Linux**: installs an async-signal-safe `SIGRTMIN + 1` handler that records `ucontext_t` registers and parks peer threads on a private futex, enumerates TIDs lock-free via `SYS_getdents64` on `/proc/self/task` (two-pass to catch mid-spawn threads), resolves stack VMAs via `/proc/self/maps`, discovers writable `PT_LOAD` segments via `dl_iterate_phdr`, forks using raw `SYS_clone` (bypassing glibc `pthread_atfork`/`malloc` locks), and immediately wakes all peers via `FUTEX_WAKE_PRIVATE`.
@@ -124,8 +124,8 @@ Coverage uses GCC `gcov` JSON v2 output and instruments forked child collector t
 ```
 
 Latest unit-test coverage across 9 test suites (including deducing-`this` CRTP hierarchies and adversarial stress tests):
-- **macOS (`Darwin arm64`)**: **92.2%** line coverage (`956/1037`), **73.6%** branch, **86.6%** function (`treiber_stack.hpp`: 97.5%, `allocator.cpp`: 98.5%, `new_operator.hpp`: 91.5%).
-- **Linux (`Linux aarch64`)**: **91.8%** line coverage (`1057/1152`), **72.5%** branch, **87.2%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 98.5%, `new_operator.hpp`: 91.5%).
+- **macOS (`Darwin arm64`)**: **92.0%** line coverage (`1045/1136`), **72.2%** branch, **86.8%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.8%, `new_operator.hpp`: 91.5%).
+- **Linux (`Linux aarch64`)**: **92.1%** line coverage (`1153/1252`), **72.0%** branch, **87.4%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.5%, `new_operator.hpp`: 91.5%).
 
 ## Performance & Comparative Benchmarks
 

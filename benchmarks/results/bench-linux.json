@@ -7,62 +7,71 @@
     "hw_threads": 6
   },
   "alloc_small": [
-    {"label": "gc_new_and_collect", "objects": 50000, "avg_ms": 7.95084, "ops_per_sec": 6.28864e+06, "ns_per_op": 159.017},
-    {"label": "raw_new_delete", "objects": 50000, "avg_ms": 1.1774, "ops_per_sec": 4.24664e+07, "ns_per_op": 23.548},
-    {"label": "make_unique", "objects": 50000, "avg_ms": 1.17884, "ops_per_sec": 4.24147e+07, "ns_per_op": 23.5767},
-    {"label": "make_shared", "objects": 50000, "avg_ms": 1.34228, "ops_per_sec": 3.72502e+07, "ns_per_op": 26.8455}
+    {"label": "gruagach_gc", "objects": 50000, "alloc_ms": 0.518815, "alloc_ops_per_sec": 9.63734e+07, "alloc_ns_per_op": 10.3763, "free_ms": 7.51032, "free_ops_per_sec": 6.65751e+06, "free_ns_per_op": 150.206, "total_ms": 8.02913, "total_ops_per_sec": 6.22732e+06, "total_ns_per_op": 160.583, "stw_us": 174.8, "delete_dispatch_ms": 0.849356},
+    {"label": "raw_new_delete", "objects": 50000, "alloc_ms": 0.808156, "alloc_ops_per_sec": 6.18693e+07, "alloc_ns_per_op": 16.1631, "free_ms": 0.322416, "free_ops_per_sec": 1.55079e+08, "free_ns_per_op": 6.44832, "total_ms": 1.13057, "total_ops_per_sec": 4.42254e+07, "total_ns_per_op": 22.6114, "stw_us": 0, "delete_dispatch_ms": 0.322416},
+    {"label": "make_unique", "objects": 50000, "alloc_ms": 0.856364, "alloc_ops_per_sec": 5.83864e+07, "alloc_ns_per_op": 17.1273, "free_ms": 0.318507, "free_ops_per_sec": 1.56982e+08, "free_ns_per_op": 6.37015, "total_ms": 1.17487, "total_ops_per_sec": 4.25578e+07, "total_ns_per_op": 23.4974, "stw_us": 0, "delete_dispatch_ms": 0.318507},
+    {"label": "make_shared", "objects": 50000, "alloc_ms": 0.867464, "alloc_ops_per_sec": 5.76393e+07, "alloc_ns_per_op": 17.3493, "free_ms": 0.347791, "free_ops_per_sec": 1.43765e+08, "free_ns_per_op": 6.95582, "total_ms": 1.21525, "total_ops_per_sec": 4.11436e+07, "total_ns_per_op": 24.3051, "stw_us": 0, "delete_dispatch_ms": 0.347791}
   ],
   "alloc_large": [
-    {"label": "gc_new_large_mmap", "objects": 256, "avg_ms": 1.69398, "ops_per_sec": 151123, "ns_per_op": 6617.11},
-    {"label": "raw_new_delete_large", "objects": 256, "avg_ms": 0.918147, "ops_per_sec": 278823, "ns_per_op": 3586.51}
+    {"label": "gruagach_gc_large", "objects": 256, "alloc_ms": 1.0286, "alloc_ops_per_sec": 248883, "alloc_ns_per_op": 4017.96, "free_ms": 0.749506, "free_ops_per_sec": 341558, "free_ns_per_op": 2927.76, "total_ms": 1.7781, "total_ops_per_sec": 143974, "total_ns_per_op": 6945.71, "stw_us": 99.4, "delete_dispatch_ms": 0.384841},
+    {"label": "raw_new_delete_large", "objects": 256, "alloc_ms": 0.782639, "alloc_ops_per_sec": 327098, "alloc_ns_per_op": 3057.19, "free_ms": 0.118308, "free_ops_per_sec": 2.16384e+06, "free_ns_per_op": 462.141, "total_ms": 0.900947, "total_ops_per_sec": 284145, "total_ns_per_op": 3519.33, "stw_us": 0, "delete_dispatch_ms": 0.118308}
   ],
   "stack_contention": [
-    {"threads": 1, "total_ops": 200000, "treiber_ops_per_sec": 3.35922e+08, "mutex_ops_per_sec": 2.20154e+08, "treiber_ns_per_op": 2.97688, "mutex_ns_per_op": 4.54227, "speedup": 1.52585},
-    {"threads": 4, "total_ops": 800000, "treiber_ops_per_sec": 3.06862e+08, "mutex_ops_per_sec": 3.00909e+07, "treiber_ns_per_op": 3.25879, "mutex_ns_per_op": 33.2326, "speedup": 10.1978}
+    {"threads": 1, "total_ops": 200000, "treiber_ops_per_sec": 3.29246e+08, "mutex_ops_per_sec": 2.1803e+08, "treiber_ns_per_op": 3.03724, "mutex_ns_per_op": 4.58653, "speedup": 1.5101},
+    {"threads": 4, "total_ops": 800000, "treiber_ops_per_sec": 3.13972e+08, "mutex_ops_per_sec": 3.41863e+07, "treiber_ns_per_op": 3.185, "mutex_ns_per_op": 29.2515, "speedup": 9.18414}
   ],
   "heap_scaling": [
-    {"live_objects": 1000, "stw_p50_us": 72, "stw_p95_us": 79.8, "stw_max_us": 81, "total_p50_us": 249, "total_p95_us": 260.6, "trace_objs_per_sec": 4.01606e+06},
-    {"live_objects": 10000, "stw_p50_us": 76, "stw_p95_us": 91.2, "stw_max_us": 92, "total_p50_us": 1026, "total_p95_us": 1192.2, "trace_objs_per_sec": 9.74659e+06},
-    {"live_objects": 50000, "stw_p50_us": 91, "stw_p95_us": 121.8, "stw_max_us": 129, "total_p50_us": 5002, "total_p95_us": 5716.6, "trace_objs_per_sec": 9.996e+06},
-    {"live_objects": 100000, "stw_p50_us": 125, "stw_p95_us": 141.8, "stw_max_us": 144, "total_p50_us": 12834, "total_p95_us": 15976.6, "trace_objs_per_sec": 7.7918e+06}
+    {"live_objects": 1000, "stw_p50_us": 79, "stw_p95_us": 90, "stw_max_us": 92, "total_p50_us": 257, "total_p95_us": 292.2, "trace_objs_per_sec": 3.89105e+06},
+    {"live_objects": 10000, "stw_p50_us": 71, "stw_p95_us": 74.2, "stw_max_us": 75, "total_p50_us": 979, "total_p95_us": 1032.8, "trace_objs_per_sec": 1.02145e+07},
+    {"live_objects": 50000, "stw_p50_us": 82, "stw_p95_us": 136.2, "stw_max_us": 148, "total_p50_us": 5226, "total_p95_us": 5849.4, "trace_objs_per_sec": 9.56755e+06},
+    {"live_objects": 100000, "stw_p50_us": 132, "stw_p95_us": 195.8, "stw_max_us": 206, "total_p50_us": 13423, "total_p95_us": 16101.8, "trace_objs_per_sec": 7.4499e+06}
   ],
   "sync_vs_async": {
     "live_objects": 50000,
     "cycles": 10,
-    "sync_wall_ms": 58.2152,
-    "async_wall_ms": 49.4226,
-    "sync_mutator_iters_per_sec": 171.777,
-    "async_mutator_iters_per_sec": 202.337,
-    "sync_pause_p50_us": 5047.29,
-    "async_stw_p50_us": 114
+    "sync_wall_ms": 58.4774,
+    "async_wall_ms": 50.5379,
+    "sync_mutator_iters_per_sec": 171.006,
+    "async_mutator_iters_per_sec": 197.871,
+    "sync_pause_p50_us": 5029.9,
+    "async_stw_p50_us": 125.5
   },
   "mt_scaling": [
-    {"threads": 1, "alloc_ops_per_sec": 110973, "stw_p50_us": 304, "stw_max_us": 373, "collected_objects": 56896},
-    {"threads": 2, "alloc_ops_per_sec": 221414, "stw_p50_us": 313, "stw_max_us": 337, "collected_objects": 12160},
-    {"threads": 4, "alloc_ops_per_sec": 445023, "stw_p50_us": 333, "stw_max_us": 375, "collected_objects": 24768},
-    {"threads": 8, "alloc_ops_per_sec": 909091, "stw_p50_us": 695, "stw_max_us": 1484, "collected_objects": 55072}
+    {"threads": 1, "alloc_ops_per_sec": 111073, "stw_p50_us": 306, "stw_max_us": 399, "collected_objects": 57152},
+    {"threads": 2, "alloc_ops_per_sec": 221516, "stw_p50_us": 297, "stw_max_us": 323, "collected_objects": 12192},
+    {"threads": 4, "alloc_ops_per_sec": 445657, "stw_p50_us": 343, "stw_max_us": 358, "collected_objects": 25024},
+    {"threads": 8, "alloc_ops_per_sec": 913301, "stw_p50_us": 503, "stw_max_us": 950, "collected_objects": 53696}
   ],
   "cyclic_reclamation": {
     "nodes": 10000,
-    "avg_ms": 1.0699,
-    "objs_per_sec": 9.34671e+06,
+    "alloc_ms": 0.450174,
+    "alloc_objs_per_sec": 2.22137e+07,
+    "free_ms": 1.15146,
+    "free_objs_per_sec": 8.6846e+06,
+    "stw_p50_us": 98,
+    "delete_dispatch_ms": 0.232208,
+    "total_ms": 1.60164,
     "bytes_reclaimed": 2560000
   },
   "stack_realistic": [
-    {"threads": 1, "treiber_ops_per_sec": 3.30374e+07, "mutex_ops_per_sec": 3.00769e+07, "treiber_p99_ns": 21, "mutex_p99_ns": 21, "treiber_fairness": 1, "mutex_fairness": 1, "speedup": 1.09843},
-    {"threads": 4, "treiber_ops_per_sec": 3.16616e+07, "mutex_ops_per_sec": 2.02553e+07, "treiber_p99_ns": 21, "mutex_p99_ns": 1973.47, "treiber_fairness": 3.80364, "mutex_fairness": 1.01367, "speedup": 1.56312}
+    {"threads": 1, "treiber_ops_per_sec": 3.25698e+07, "mutex_ops_per_sec": 3.03752e+07, "treiber_p99_ns": 21, "mutex_p99_ns": 21, "treiber_fairness": 1, "mutex_fairness": 1, "speedup": 1.07225},
+    {"threads": 4, "treiber_ops_per_sec": 3.11724e+07, "mutex_ops_per_sec": 1.35243e+07, "treiber_p99_ns": 41.5, "mutex_p99_ns": 3187.5, "treiber_fairness": 1.69775, "mutex_fairness": 1.01639, "speedup": 2.30491}
   ],
   "tlab_mt_alloc_burst": [
-    {"threads": 1, "total_objects": 25000, "gc_ops_per_sec": 9.56377e+06, "gc_ns_per_op": 104.561, "raw_ops_per_sec": 3.4112e+07, "raw_ns_per_op": 29.3152, "shared_ops_per_sec": 3.23895e+07, "shared_ns_per_op": 30.8742, "gc_scaling_vs_1t": 1},
-    {"threads": 2, "total_objects": 50000, "gc_ops_per_sec": 6.85059e+06, "gc_ns_per_op": 145.973, "raw_ops_per_sec": 6.38778e+07, "raw_ns_per_op": 15.6549, "shared_ops_per_sec": 6.21571e+07, "shared_ns_per_op": 16.0883, "gc_scaling_vs_1t": 0.716307},
-    {"threads": 4, "total_objects": 100000, "gc_ops_per_sec": 6.21789e+06, "gc_ns_per_op": 160.826, "raw_ops_per_sec": 1.11498e+08, "raw_ns_per_op": 8.96879, "shared_ops_per_sec": 1.21163e+08, "shared_ns_per_op": 8.25331, "gc_scaling_vs_1t": 0.650151},
-    {"threads": 8, "total_objects": 200000, "gc_ops_per_sec": 5.72534e+06, "gc_ns_per_op": 174.662, "raw_ops_per_sec": 1.19473e+08, "raw_ns_per_op": 8.37006, "shared_ops_per_sec": 1.06323e+08, "shared_ns_per_op": 9.40528, "gc_scaling_vs_1t": 0.598649}
+    {"threads": 1, "total_objects": 25000, "gc_alloc_ms": 0.267402, "gc_alloc_ops_per_sec": 9.34921e+07, "gc_alloc_ns_per_op": 10.6961, "gc_free_ms": 2.58905, "gc_free_ops_per_sec": 9.65606e+06, "gc_free_ns_per_op": 103.562, "gc_stw_us": 140, "gc_delete_ms": 0.235166, "raw_alloc_ms": 0.468818, "raw_alloc_ops_per_sec": 5.33256e+07, "raw_alloc_ns_per_op": 18.7527, "raw_free_ms": 0.162291, "raw_free_ops_per_sec": 1.54044e+08, "raw_free_ns_per_op": 6.49165, "shared_alloc_ms": 0.490665, "shared_alloc_ops_per_sec": 5.09513e+07, "shared_alloc_ns_per_op": 19.6266, "shared_free_ms": 0.170805, "shared_free_ops_per_sec": 1.46366e+08, "shared_free_ns_per_op": 6.8322, "gc_alloc_scaling_vs_1t": 1},
+    {"threads": 2, "total_objects": 50000, "gc_alloc_ms": 0.517276, "gc_alloc_ops_per_sec": 9.66602e+07, "gc_alloc_ns_per_op": 10.3455, "gc_free_ms": 8.98665, "gc_free_ops_per_sec": 5.56381e+06, "gc_free_ns_per_op": 179.733, "gc_stw_us": 197.333, "gc_delete_ms": 0.810109, "raw_alloc_ms": 0.523971, "raw_alloc_ops_per_sec": 9.54252e+07, "raw_alloc_ns_per_op": 10.4794, "raw_free_ms": 0.160569, "raw_free_ops_per_sec": 3.11393e+08, "raw_free_ns_per_op": 3.21137, "shared_alloc_ms": 0.558137, "shared_alloc_ops_per_sec": 8.95837e+07, "shared_alloc_ns_per_op": 11.1627, "shared_free_ms": 0.173624, "shared_free_ops_per_sec": 2.87978e+08, "shared_free_ns_per_op": 3.47249, "gc_alloc_scaling_vs_1t": 1.03389},
+    {"threads": 4, "total_objects": 100000, "gc_alloc_ms": 1.11861, "gc_alloc_ops_per_sec": 8.93968e+07, "gc_alloc_ns_per_op": 11.1861, "gc_free_ms": 24.5258, "gc_free_ops_per_sec": 4.07734e+06, "gc_free_ns_per_op": 245.258, "gc_stw_us": 258.667, "gc_delete_ms": 3.0717, "raw_alloc_ms": 0.880886, "raw_alloc_ops_per_sec": 1.13522e+08, "raw_alloc_ns_per_op": 8.80886, "raw_free_ms": 0.312485, "raw_free_ops_per_sec": 3.20015e+08, "raw_free_ns_per_op": 3.12485, "shared_alloc_ms": 0.90747, "shared_alloc_ops_per_sec": 1.10197e+08, "shared_alloc_ns_per_op": 9.0747, "shared_free_ms": 0.34261, "shared_free_ops_per_sec": 2.91877e+08, "shared_free_ns_per_op": 3.4261, "gc_alloc_scaling_vs_1t": 0.956197},
+    {"threads": 8, "total_objects": 200000, "gc_alloc_ms": 2.22058, "gc_alloc_ops_per_sec": 9.00667e+07, "gc_alloc_ns_per_op": 11.1029, "gc_free_ms": 52.8055, "gc_free_ops_per_sec": 3.78748e+06, "gc_free_ns_per_op": 264.027, "gc_stw_us": 436.333, "gc_delete_ms": 6.50052, "raw_alloc_ms": 1.56983, "raw_alloc_ops_per_sec": 1.27402e+08, "raw_alloc_ns_per_op": 7.84915, "raw_free_ms": 0.77047, "raw_free_ops_per_sec": 2.59582e+08, "raw_free_ns_per_op": 3.85235, "shared_alloc_ms": 1.82915, "shared_alloc_ops_per_sec": 1.09341e+08, "shared_alloc_ns_per_op": 9.14574, "shared_free_ms": 0.749776, "shared_free_ops_per_sec": 2.66746e+08, "shared_free_ns_per_op": 3.74888, "gc_alloc_scaling_vs_1t": 0.963362}
   ],
   "mixed_size_workload": {
     "total_objects": 10032,
-    "avg_ms": 8.3712,
-    "ops_per_sec": 1.19839e+06,
-    "stw_p50_us": 295,
+    "alloc_ms": 2.76898,
+    "alloc_ops_per_sec": 3.623e+06,
+    "free_ms": 6.03984,
+    "free_ops_per_sec": 1.66097e+06,
+    "delete_dispatch_ms": 0.441065,
+    "total_ms": 8.80882,
+    "stw_p50_us": 322,
     "bytes_reclaimed": 45723648
   }
 }

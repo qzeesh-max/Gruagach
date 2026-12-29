@@ -34,6 +34,7 @@ class Collector {
 public:
     static constexpr std::size_t kMaxGlobalRanges = 16;
     static constexpr std::size_t kMaxExplicitRoots = 1024;
+    static constexpr std::size_t kNumIntakeShards = 16;
 
     static Collector& instance() noexcept;
 
@@ -107,13 +108,19 @@ private:
     void unlink_locked(AllocHeader* hdr) noexcept;
     CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
 
-    [[gnu::noinline]] void run_child_collector(int write_fd, AllocHeader* adopted) const noexcept;
+    [[gnu::noinline]] void run_child_collector(int write_fd,
+                                               AllocHeader* const* adopted_shards,
+                                               std::size_t shard_count) const noexcept;
+
+    struct alignas(64) IntakeShard {
+        TreiberStack<AllocHeader, &AllocHeader::intake_next> stack{};
+    };
 
     CollectorConfig config_{};
     SlabAllocator allocator_{};
 
-    // Mutators push newly allocated headers here without locking.
-    TreiberStack<AllocHeader, &AllocHeader::intake_next> intake_stack_{};
+    // Sharded lock-free intake stacks eliminate single-head CAS contention across threads.
+    std::array<IntakeShard, kNumIntakeShards> intake_shards_{};
 
     // Forked collector reaper pushes unreachable headers here for the main
     // process to destroy and reclaim.
