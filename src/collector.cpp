@@ -1,6 +1,8 @@
 #include "gruagach/collector.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -67,7 +69,105 @@ std::size_t align_up_8(std::size_t n) noexcept {
 
 inline constexpr std::size_t kNotFound = ~std::size_t{0};
 
+struct GenStatsAccum {
+    GenerationCounters eden{};
+    GenerationCounters survivor{};
+    GenerationCounters old_gen{};
+    std::size_t promoted_objects = 0;
+    std::size_t promoted_bytes = 0;
+    std::array<std::size_t, kGcAgeBuckets> age_objects{};
+    std::array<std::size_t, kGcAgeBuckets> age_bytes{};
+};
+
+void accumulate_gen_stats(GenStatsAccum& acc,
+                          std::uint32_t birth_cycle,
+                          std::size_t block_size,
+                          std::uint64_t cycle_id,
+                          std::uint16_t tenuring_threshold,
+                          bool survived) noexcept {
+    const std::uint32_t cur = static_cast<std::uint32_t>(cycle_id);
+    const std::uint32_t age = (cur >= birth_cycle) ? (cur - birth_cycle) : 0u;
+    const std::uint32_t eff_threshold =
+        tenuring_threshold > 0 ? static_cast<std::uint32_t>(tenuring_threshold) : 1u;
+
+    if (age == 0) {
+        acc.eden.before_objects += 1;
+        acc.eden.before_bytes += block_size;
+        if (survived) {
+            acc.eden.after_objects += 1;
+            acc.eden.after_bytes += block_size;
+        }
+    } else if (age < eff_threshold) {
+        acc.survivor.before_objects += 1;
+        acc.survivor.before_bytes += block_size;
+        if (survived) {
+            acc.survivor.after_objects += 1;
+            acc.survivor.after_bytes += block_size;
+        }
+    } else if (age == eff_threshold) {
+        acc.survivor.before_objects += 1;
+        acc.survivor.before_bytes += block_size;
+        if (survived) {
+            acc.old_gen.after_objects += 1;
+            acc.old_gen.after_bytes += block_size;
+            acc.promoted_objects += 1;
+            acc.promoted_bytes += block_size;
+        }
+    } else {
+        acc.old_gen.before_objects += 1;
+        acc.old_gen.before_bytes += block_size;
+        if (survived) {
+            acc.old_gen.after_objects += 1;
+            acc.old_gen.after_bytes += block_size;
+        }
+    }
+
+    if (survived) {
+        const std::size_t bucket =
+            age < kGcAgeBuckets ? static_cast<std::size_t>(age) : (kGcAgeBuckets - 1);
+        acc.age_objects[bucket] += 1;
+        acc.age_bytes[bucket] += block_size;
+    }
+}
+
+void apply_gen_stats(CollectionStats& stats, const GenStatsAccum& acc) noexcept {
+    stats.eden = acc.eden;
+    stats.survivor = acc.survivor;
+    stats.old_gen = acc.old_gen;
+    stats.promoted_objects = acc.promoted_objects;
+    stats.promoted_bytes = acc.promoted_bytes;
+    stats.age_objects = acc.age_objects;
+    stats.age_bytes = acc.age_bytes;
+    stats.heap_before_bytes =
+        acc.eden.before_bytes + acc.survivor.before_bytes + acc.old_gen.before_bytes;
+    stats.heap_after_bytes =
+        acc.eden.after_bytes + acc.survivor.after_bytes + acc.old_gen.after_bytes;
+}
+
 #if !defined(_WIN32)
+struct ChildTraceSummary {
+    static constexpr std::uint64_t kMagic = 0x4743545241434531ULL;  // "GCTRACE1"
+
+    std::uint64_t magic = kMagic;
+    std::uint64_t trace_time_us = 0;
+    GenStatsAccum gen{};
+};
+
+bool read_exact(int fd, void* buf, std::size_t bytes) noexcept {
+    auto* ptr = static_cast<std::byte*>(buf);
+    std::size_t got = 0;
+    while (got < bytes) {
+        const ssize_t rc = read(fd, ptr + got, bytes - got);
+        if (rc > 0) {
+            got += static_cast<std::size_t>(rc);
+        } else if (rc < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
 [[noreturn]] void child_exit(int code) noexcept {
 #if defined(GRUAGACH_COVERAGE)
     __gcov_dump();
@@ -401,24 +501,53 @@ Collector& Collector::instance() noexcept {
     return s_instance;
 }
 
-Collector::Collector() noexcept {
+Collector::Collector() noexcept : start_time_us_(now_us()) {
     for (auto& slot : explicit_roots_) {
         slot.store(nullptr, std::memory_order_relaxed);
+    }
+    if (const char* env_log = std::getenv("GRUAGACH_GC_LOG"); env_log != nullptr) {
+        const GcLogLevel parsed = parse_gc_log_level_env(env_log);
+        if (parsed != GcLogLevel::Off) {
+            config_.log.level = parsed;
+            logger_.configure(config_.log);
+        }
     }
     global_range_count_ = discover_global_ranges(global_ranges_, kMaxGlobalRanges);
 }
 
 Collector::~Collector() noexcept {
     if (config_.drain_on_exit) {
-        (void)drain_all();
+        (void)drain_all_impl(true);
     } else {
         wait_for_collection();
-        (void)process_deletes();
+        (void)process_deletes_impl(false, nullptr);
     }
+    // Flush queued exit-drain events and join the background logger thread
+    // before SlabAllocator::~SlabAllocator() runs.
+    logger_.shutdown();
 }
 
 void Collector::configure(const CollectorConfig& config) noexcept {
     config_ = config;
+    logger_.configure(config_.log);
+}
+
+void Collector::set_log_level(GcLogLevel level) noexcept {
+    config_.log.level = level;
+    logger_.set_level(level);
+}
+
+void Collector::flush_logs() noexcept {
+    logger_.flush();
+}
+
+std::uint64_t Collector::dropped_log_count() const noexcept {
+    return logger_.dropped_count();
+}
+
+std::uint64_t Collector::uptime_us() const noexcept {
+    const std::uint64_t now = now_us();
+    return now >= start_time_us_ ? (now - start_time_us_) : 0;
 }
 
 void* Collector::allocate(std::size_t size,
@@ -429,6 +558,7 @@ void* Collector::allocate(std::size_t size,
     if (hdr == nullptr) {
         return nullptr;
     }
+    hdr->birth_cycle = alloc_cycle_.load(std::memory_order_relaxed);
     intake_shards_[shard & (kNumIntakeShards - 1)].stack.push(hdr);
     return hdr->payload;
 }
@@ -471,11 +601,13 @@ void Collector::remove_root(void** slot) noexcept {
     }
 }
 
-void Collector::splice_adopted_locked(AllocHeader* adopted) noexcept {
+std::size_t Collector::splice_adopted_locked(AllocHeader* adopted) noexcept {
+    std::size_t count = 0;
     AllocHeader* cur = adopted;
     while (cur != nullptr) {
         AllocHeader* next = cur->intake_next;
         cur->intake_next = nullptr;
+        ++count;
 
         if (cur->state.load(std::memory_order_acquire) ==
             static_cast<std::uint8_t>(AllocState::Aborted)) {
@@ -491,6 +623,7 @@ void Collector::splice_adopted_locked(AllocHeader* adopted) noexcept {
         }
         cur = next;
     }
+    return count;
 }
 
 void Collector::unlink_locked(AllocHeader* hdr) noexcept {
@@ -507,68 +640,120 @@ void Collector::unlink_locked(AllocHeader* hdr) noexcept {
 }
 
 #if !defined(_WIN32)
-Collector::ForkCycle Collector::start_fork_cycle() noexcept {
+Collector::ForkCycle Collector::start_fork_cycle(bool is_async) noexcept {
     ForkCycle cycle{};
     cycle.start_us = now_us();
+    cycle.is_async = is_async;
+
+    const std::uint16_t tenuring_threshold = logger_.tenuring_threshold();
+    cycle.tenuring_threshold = tenuring_threshold;
 
     int pipe_fd[2]{-1, -1};
     if (pipe(pipe_fd) != 0) {
         return cycle;
     }
 
-    // Acquire track_mutex_ BEFORE suspending peer threads so no suspended
-    // thread can hold it.
-    std::lock_guard<std::mutex> track_lock(track_mutex_);
+    std::size_t threads_snapshotted = 0;
+    std::size_t adopted_objects = 0;
+    std::uint64_t suspend_us = 0;
+    std::uint64_t fork_us = 0;
+    std::uint64_t stw_pause_us = 0;
+    std::uint64_t cid = 0;
+    pid_t pid = -1;
 
-    volatile int sp_floor_marker = 0;
-    const std::uint64_t stw_start = now_us();
-    prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
+    {
+        // Acquire track_mutex_ BEFORE suspending peer threads so no suspended
+        // thread can hold it.
+        std::lock_guard<std::mutex> track_lock(track_mutex_);
 
-    // Atomically detach all allocations made up to the STW instant across shards.
-    AllocHeader* adopted_shards[kNumIntakeShards]{};
-    for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
-        adopted_shards[i] = intake_shards_[i].stack.take_all();
-    }
+        volatile int sp_floor_marker = 0;
+        const std::uint64_t stw_start = now_us();
+        prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
+        const std::uint64_t suspend_done = now_us();
+        suspend_us = suspend_done - stw_start;
+        threads_snapshotted = snapshot_session_.count;
 
-    const pid_t pid = fork_snapshot_process();
-    if (pid == 0) {
-        // Forked child process: async-signal-safe, malloc-free tracing only.
-#if defined(GRUAGACH_COVERAGE)
-        __gcov_reset();
-#endif
-        close(pipe_fd[0]);
-        run_child_collector(pipe_fd[1], adopted_shards, kNumIntakeShards);
-        child_exit(0);
-    }
-
-    // Parent: immediately resume all peer threads before doing any I/O.
-    resume_and_cleanup(snapshot_session_);
-    cycle.stw_pause_us = now_us() - stw_start;
-
-    close(pipe_fd[1]);
-    if (pid < 0) {
-        close(pipe_fd[0]);
-        // Re-adopt so allocations are never lost on fork failure.
+        // Atomically detach all allocations made up to the STW instant across shards.
+        AllocHeader* adopted_shards[kNumIntakeShards]{};
         for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
-            splice_adopted_locked(adopted_shards[i]);
+            adopted_shards[i] = intake_shards_[i].stack.take_all();
         }
-        return cycle;
-    }
 
-    // Splice adopted objects into coordinator-owned tracked list.
-    for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
-        splice_adopted_locked(adopted_shards[i]);
+        // Assign cycle ID and advance allocation birth cycle before forking so
+        // allocations after resume belong to the next Eden generation.
+        cid = cycle_counter_.fetch_add(1, std::memory_order_acq_rel);
+        alloc_cycle_.store(static_cast<std::uint32_t>(cid + 1), std::memory_order_relaxed);
+
+        const std::uint64_t fork_start = now_us();
+        pid = fork_snapshot_process();
+        if (pid == 0) {
+            // Forked child process: async-signal-safe, malloc-free tracing only.
+#if defined(GRUAGACH_COVERAGE)
+            __gcov_reset();
+#endif
+            close(pipe_fd[0]);
+            run_child_collector(pipe_fd[1], adopted_shards, kNumIntakeShards,
+                                cid, cycle.tenuring_threshold);
+            child_exit(0);
+        }
+
+        // Parent: immediately resume all peer threads before doing any I/O or logging.
+        resume_and_cleanup(snapshot_session_);
+        const std::uint64_t resume_done = now_us();
+        fork_us = resume_done - fork_start;
+        stw_pause_us = resume_done - stw_start;
+
+        close(pipe_fd[1]);
+        if (pid < 0) {
+            close(pipe_fd[0]);
+            // Re-adopt so allocations are never lost on fork failure.
+            for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+                (void)splice_adopted_locked(adopted_shards[i]);
+            }
+            return cycle;
+        }
+
+        // Splice adopted objects into coordinator-owned tracked list.
+        for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
+            adopted_objects += splice_adopted_locked(adopted_shards[i]);
+        }
     }
 
     cycle.pid = pid;
     cycle.read_fd = pipe_fd[0];
+    cycle.cycle_id = cid;
+    cycle.suspend_us = suspend_us;
+    cycle.fork_us = fork_us;
+    cycle.stw_pause_us = stw_pause_us;
+    cycle.threads_snapshotted = threads_snapshotted;
+    cycle.adopted_objects = adopted_objects;
     cycle.valid = true;
+
+    if (logger_.level() != GcLogLevel::Off) {
+        GcLogRecord rec{};
+        rec.kind = GcLogEventKind::Pause;
+        rec.pause.cycle_id = cid;
+        rec.pause.uptime_us = uptime_us();
+        rec.pause.is_async = is_async;
+        rec.pause.threads_snapshotted = threads_snapshotted;
+        rec.pause.adopted_objects = adopted_objects;
+        rec.pause.suspend_us = suspend_us;
+        rec.pause.fork_us = fork_us;
+        rec.pause.stw_pause_us = stw_pause_us;
+        (void)logger_.enqueue(rec);
+    }
+
     return cycle;
 }
 
 void Collector::run_child_collector(int write_fd,
                                     AllocHeader* const* adopted_shards,
-                                    std::size_t shard_count) const noexcept {
+                                    std::size_t shard_count,
+                                    std::uint64_t cycle_id,
+                                    std::uint16_t tenuring_threshold) const noexcept {
+    const std::uint64_t trace_start = now_us();
+    ChildTraceSummary summary{};
+
     std::size_t total = 0;
     for (AllocHeader* h = track_head_; h != nullptr; h = h->track_next) {
         if (is_active_header(h)) {
@@ -584,6 +769,8 @@ void Collector::run_child_collector(int write_fd,
     }
 
     if (total == 0) {
+        summary.trace_time_us = now_us() - trace_start;
+        (void)write_all(write_fd, &summary, sizeof(summary));
         close(write_fd);
         child_exit(0);
     }
@@ -627,6 +814,8 @@ void Collector::run_child_collector(int write_fd,
     ctx.count = idx;
 
     if (ctx.count == 0) {
+        summary.trace_time_us = now_us() - trace_start;
+        (void)write_all(write_fd, &summary, sizeof(summary));
         munmap(scratch, scratch_bytes);
         close(write_fd);
         child_exit(0);
@@ -709,26 +898,36 @@ void Collector::run_child_collector(int write_fd,
         }
     }
 
-    // 5. Stream unreachable AllocHeader* pointers back to the parent process.
+    // 5. Compute generational stats & write summary header before unreachable pointers.
+    for (std::size_t i = 0; i < ctx.count; ++i) {
+        const AllocHeader* hdr = ctx.entries[i].hdr;
+        accumulate_gen_stats(summary.gen, hdr->birth_cycle, hdr->block_size,
+                             cycle_id, tenuring_threshold, ctx.marked[i] != 0);
+    }
+    summary.trace_time_us = now_us() - trace_start;
+    const bool summary_ok = write_all(write_fd, &summary, sizeof(summary));
+
     constexpr std::size_t kBatchCap = 256;
     AllocHeader* batch[kBatchCap];
     std::size_t batch_len = 0;
 
-    for (std::size_t i = 0; i < ctx.count; ++i) {
-        if (ctx.marked[i] != 0) {
-            continue;
-        }
-        batch[batch_len++] = ctx.entries[i].hdr;
-        if (batch_len == kBatchCap) {
-            if (!write_all(write_fd, batch, batch_len * sizeof(AllocHeader*))) {
-                break;
+    if (summary_ok) {
+        for (std::size_t i = 0; i < ctx.count; ++i) {
+            if (ctx.marked[i] != 0) {
+                continue;
             }
-            batch_len = 0;
+            batch[batch_len++] = ctx.entries[i].hdr;
+            if (batch_len == kBatchCap) {
+                if (!write_all(write_fd, batch, batch_len * sizeof(AllocHeader*))) {
+                    break;
+                }
+                batch_len = 0;
+            }
         }
-    }
 
-    if (batch_len > 0) {
-        (void)write_all(write_fd, batch, batch_len * sizeof(AllocHeader*));
+        if (batch_len > 0) {
+            (void)write_all(write_fd, batch, batch_len * sizeof(AllocHeader*));
+        }
     }
 
     munmap(scratch, scratch_bytes);
@@ -738,36 +937,68 @@ void Collector::run_child_collector(int write_fd,
 
 CollectionStats Collector::finish_cycle_from_pipe(const ForkCycle& cycle) noexcept {
     CollectionStats stats{};
+    stats.cycle_id = cycle.cycle_id;
     stats.child_pid = cycle.pid;
+    stats.suspend_us = cycle.suspend_us;
+    stats.fork_us = cycle.fork_us;
     stats.stw_pause_us = cycle.stw_pause_us;
+    stats.threads_snapshotted = cycle.threads_snapshotted;
+    stats.adopted_objects = cycle.adopted_objects;
+
+    ChildTraceSummary summary{};
+    const bool got_summary = read_exact(cycle.read_fd, &summary, sizeof(summary)) &&
+                             summary.magic == ChildTraceSummary::kMagic;
+    if (got_summary) {
+        stats.trace_time_us = summary.trace_time_us;
+        apply_gen_stats(stats, summary.gen);
+    }
 
     AllocHeader* dead_buf[256];
     std::byte partial_buf[sizeof(AllocHeader*)];
     std::size_t partial_len = 0;
 
-    for (;;) {
-        const ssize_t rc = read_some(cycle.read_fd, dead_buf, sizeof(dead_buf));
-        if (rc == 0) {
-            break;
-        }
-        if (rc < 0) {
-            break;
-        }
+    if (got_summary) {
+        for (;;) {
+            const ssize_t rc = read_some(cycle.read_fd, dead_buf, sizeof(dead_buf));
+            if (rc <= 0) {
+                break;
+            }
 
-        const auto* bytes = reinterpret_cast<const std::byte*>(dead_buf);
-        std::size_t offset = 0;
-        const std::size_t avail = static_cast<std::size_t>(rc);
+            const auto* bytes = reinterpret_cast<const std::byte*>(dead_buf);
+            std::size_t offset = 0;
+            const std::size_t avail = static_cast<std::size_t>(rc);
 
-        if (partial_len > 0) {
-            const std::size_t need = sizeof(AllocHeader*) - partial_len;
-            const std::size_t take = avail < need ? avail : need;
-            std::memcpy(partial_buf + partial_len, bytes, take);
-            partial_len += take;
-            offset += take;
-            if (partial_len == sizeof(AllocHeader*)) {
+            if (partial_len > 0) {
+                const std::size_t need = sizeof(AllocHeader*) - partial_len;
+                const std::size_t take = avail < need ? avail : need;
+                std::memcpy(partial_buf + partial_len, bytes, take);
+                partial_len += take;
+                offset += take;
+                if (partial_len == sizeof(AllocHeader*)) {
+                    AllocHeader* hdr = nullptr;
+                    std::memcpy(&hdr, partial_buf, sizeof(hdr));
+                    partial_len = 0;
+                    if (hdr != nullptr && hdr->magic == AllocHeader::kMagic) {
+                        std::uint8_t expected = static_cast<std::uint8_t>(AllocState::Active);
+                        if (hdr->state.compare_exchange_strong(
+                                expected,
+                                static_cast<std::uint8_t>(AllocState::PendingDelete),
+                                std::memory_order_acq_rel,
+                                std::memory_order_relaxed)) {
+                            stats.collected_objects += 1;
+                            stats.bytes_reclaimed += hdr->block_size;
+                            pending_delete_count_.fetch_add(1, std::memory_order_release);
+                            pending_deletes_.push(hdr);
+                        }
+                    }
+                }
+            }
+
+            const std::size_t remaining = avail - offset;
+            const std::size_t full_ptrs = remaining / sizeof(AllocHeader*);
+            for (std::size_t i = 0; i < full_ptrs; ++i) {
                 AllocHeader* hdr = nullptr;
-                std::memcpy(&hdr, partial_buf, sizeof(hdr));
-                partial_len = 0;
+                std::memcpy(&hdr, bytes + offset + i * sizeof(AllocHeader*), sizeof(hdr));
                 if (hdr != nullptr && hdr->magic == AllocHeader::kMagic) {
                     std::uint8_t expected = static_cast<std::uint8_t>(AllocState::Active);
                     if (hdr->state.compare_exchange_strong(
@@ -782,33 +1013,13 @@ CollectionStats Collector::finish_cycle_from_pipe(const ForkCycle& cycle) noexce
                     }
                 }
             }
-        }
 
-        const std::size_t remaining = avail - offset;
-        const std::size_t full_ptrs = remaining / sizeof(AllocHeader*);
-        for (std::size_t i = 0; i < full_ptrs; ++i) {
-            AllocHeader* hdr = nullptr;
-            std::memcpy(&hdr, bytes + offset + i * sizeof(AllocHeader*), sizeof(hdr));
-            if (hdr != nullptr && hdr->magic == AllocHeader::kMagic) {
-                std::uint8_t expected = static_cast<std::uint8_t>(AllocState::Active);
-                if (hdr->state.compare_exchange_strong(
-                        expected,
-                        static_cast<std::uint8_t>(AllocState::PendingDelete),
-                        std::memory_order_acq_rel,
-                        std::memory_order_relaxed)) {
-                    stats.collected_objects += 1;
-                    stats.bytes_reclaimed += hdr->block_size;
-                    pending_delete_count_.fetch_add(1, std::memory_order_release);
-                    pending_deletes_.push(hdr);
-                }
+            const std::size_t consumed = offset + full_ptrs * sizeof(AllocHeader*);
+            const std::size_t leftover = avail - consumed;
+            if (leftover > 0) {
+                std::memcpy(partial_buf, bytes + consumed, leftover);
+                partial_len = leftover;
             }
-        }
-
-        const std::size_t consumed = offset + full_ptrs * sizeof(AllocHeader*);
-        const std::size_t leftover = avail - consumed;
-        if (leftover > 0) {
-            std::memcpy(partial_buf, bytes + consumed, leftover);
-            partial_len = leftover;
         }
     }
 
@@ -827,6 +1038,30 @@ CollectionStats Collector::finish_cycle_from_pipe(const ForkCycle& cycle) noexce
         std::lock_guard<std::mutex> lock(stats_mutex_);
         last_stats_ = stats;
     }
+
+    if (logger_.level() != GcLogLevel::Off) {
+        GcLogRecord rec{};
+        rec.kind = GcLogEventKind::Trace;
+        rec.trace.cycle_id = stats.cycle_id;
+        rec.trace.uptime_us = uptime_us();
+        rec.trace.child_pid = stats.child_pid;
+        rec.trace.tenuring_threshold = cycle.tenuring_threshold;
+        rec.trace.trace_time_us = stats.trace_time_us;
+        rec.trace.collected_objects = stats.collected_objects;
+        rec.trace.bytes_reclaimed = stats.bytes_reclaimed;
+        rec.trace.heap_before_bytes = stats.heap_before_bytes;
+        rec.trace.heap_after_bytes = stats.heap_after_bytes;
+        rec.trace.live_objects = stats.live_objects;
+        rec.trace.eden = stats.eden;
+        rec.trace.survivor = stats.survivor;
+        rec.trace.old_gen = stats.old_gen;
+        rec.trace.promoted_objects = stats.promoted_objects;
+        rec.trace.promoted_bytes = stats.promoted_bytes;
+        rec.trace.age_objects = stats.age_objects;
+        rec.trace.age_bytes = stats.age_bytes;
+        (void)logger_.enqueue(rec);
+    }
+
     return stats;
 }
 
@@ -978,31 +1213,66 @@ CollectionStats Collector::collect() {
         return last_stats();
     }
 
+    const std::uint64_t cycle_start_us = now_us();
     CollectionStats stats{};
 #if defined(_WIN32)
-    const std::uint64_t start_us = now_us();
+    const std::uint16_t tenuring_threshold = logger_.tenuring_threshold();
+    std::uint64_t cid = 0;
+    std::uint64_t suspend_us = 0;
+    std::uint64_t snap_us = 0;
+    std::size_t threads_snapshotted = 0;
+    std::size_t adopted_objects = 0;
     WinSnapshot* snap = nullptr;
     {
         std::lock_guard<std::mutex> track_lock(track_mutex_);
         volatile int sp_floor_marker = 0;
         const std::uint64_t stw_start = now_us();
         prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
+        const std::uint64_t suspend_done = now_us();
+        suspend_us = suspend_done - stw_start;
+        threads_snapshotted = snapshot_session_.count;
 
         AllocHeader* adopted_shards[kNumIntakeShards]{};
         for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
             adopted_shards[i] = intake_shards_[i].stack.take_all();
         }
+        cid = cycle_counter_.fetch_add(1, std::memory_order_acq_rel);
+        alloc_cycle_.store(static_cast<std::uint32_t>(cid + 1), std::memory_order_relaxed);
+
+        const std::uint64_t snap_start = now_us();
         snap = capture_win_snapshot(track_head_, adopted_shards, kNumIntakeShards,
                                     snapshot_session_, global_ranges_, global_range_count_,
-                                    config_.scan_globals, explicit_roots_, start_us, stw_start);
+                                    config_.scan_globals, explicit_roots_, cycle_start_us, stw_start);
         resume_and_cleanup(snapshot_session_);
+        snap_us = now_us() - snap_start;
         for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
-            splice_adopted_locked(adopted_shards[i]);
+            adopted_objects += splice_adopted_locked(adopted_shards[i]);
         }
     }
     if (snap != nullptr) {
+        if (logger_.level() != GcLogLevel::Off) {
+            GcLogRecord rec{};
+            rec.kind = GcLogEventKind::Pause;
+            rec.pause.cycle_id = cid;
+            rec.pause.uptime_us = uptime_us();
+            rec.pause.is_async = false;
+            rec.pause.threads_snapshotted = threads_snapshotted;
+            rec.pause.adopted_objects = adopted_objects;
+            rec.pause.suspend_us = suspend_us;
+            rec.pause.fork_us = snap_us;
+            rec.pause.stw_pause_us = snap->stw_pause_us;
+            (void)logger_.enqueue(rec);
+        }
+
+        const std::uint64_t trace_start = now_us();
+        stats.cycle_id = cid;
         stats.child_pid = current_process_id();
+        stats.suspend_us = suspend_us;
+        stats.fork_us = snap_us;
         stats.stw_pause_us = snap->stw_pause_us;
+        stats.threads_snapshotted = threads_snapshotted;
+        stats.adopted_objects = adopted_objects;
+        GenStatsAccum gen{};
         const std::size_t count = snap->entries.size;
         if (count > 0) {
             VmVec<std::uint8_t> marked{};
@@ -1028,8 +1298,11 @@ CollectionStats Collector::collect() {
                     }
                 }
                 for (std::size_t i = 0; i < count; ++i) {
-                    if (marked.data[i] == 0) {
-                        AllocHeader* hdr = snap->entries.data[i].hdr;
+                    AllocHeader* hdr = snap->entries.data[i].hdr;
+                    const bool survived = (marked.data[i] != 0);
+                    accumulate_gen_stats(gen, hdr->birth_cycle, hdr->block_size,
+                                         cid, tenuring_threshold, survived);
+                    if (!survived) {
                         std::uint8_t exp = static_cast<std::uint8_t>(AllocState::Active);
                         if (hdr->state.compare_exchange_strong(
                                 exp, static_cast<std::uint8_t>(AllocState::PendingDelete),
@@ -1045,22 +1318,65 @@ CollectionStats Collector::collect() {
             marked.free_all();
             worklist.free_all();
         }
+        stats.trace_time_us = now_us() - trace_start;
+        apply_gen_stats(stats, gen);
         stats.total_time_us = now_us() - snap->start_us;
         snap->release();
+
+        if (logger_.level() != GcLogLevel::Off) {
+            GcLogRecord rec{};
+            rec.kind = GcLogEventKind::Trace;
+            rec.trace.cycle_id = stats.cycle_id;
+            rec.trace.uptime_us = uptime_us();
+            rec.trace.child_pid = stats.child_pid;
+            rec.trace.tenuring_threshold = tenuring_threshold;
+            rec.trace.trace_time_us = stats.trace_time_us;
+            rec.trace.collected_objects = stats.collected_objects;
+            rec.trace.bytes_reclaimed = stats.bytes_reclaimed;
+            rec.trace.heap_before_bytes = stats.heap_before_bytes;
+            rec.trace.heap_after_bytes = stats.heap_after_bytes;
+            rec.trace.live_objects = allocator_.alloc_count();
+            rec.trace.eden = stats.eden;
+            rec.trace.survivor = stats.survivor;
+            rec.trace.old_gen = stats.old_gen;
+            rec.trace.promoted_objects = stats.promoted_objects;
+            rec.trace.promoted_bytes = stats.promoted_bytes;
+            rec.trace.age_objects = stats.age_objects;
+            rec.trace.age_bytes = stats.age_bytes;
+            (void)logger_.enqueue(rec);
+        }
     }
 #else
-    const ForkCycle cycle = start_fork_cycle();
+    const ForkCycle cycle = start_fork_cycle(false);
     if (cycle.valid) {
         stats = finish_cycle_from_pipe(cycle);
     }
 #endif
 
     collecting_.store(false, std::memory_order_release);
-    process_deletes();
+    std::uint64_t delete_us = 0;
+    const std::size_t deleted = process_deletes_impl(false, &delete_us);
+    stats.delete_time_us = delete_us;
+    stats.total_time_us = now_us() - cycle_start_us;
     stats.live_objects = allocator_.alloc_count();
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         last_stats_ = stats;
+    }
+    if (logger_.level() != GcLogLevel::Off) {
+        GcLogRecord rec{};
+        rec.kind = GcLogEventKind::Dispatch;
+        rec.dispatch.cycle_id = stats.cycle_id;
+        rec.dispatch.uptime_us = uptime_us();
+        rec.dispatch.is_cycle_complete = true;
+        rec.dispatch.deleted_objects = deleted;
+        rec.dispatch.live_objects = stats.live_objects;
+        rec.dispatch.heap_before_bytes = stats.heap_before_bytes;
+        rec.dispatch.heap_after_bytes = stats.heap_after_bytes;
+        rec.dispatch.stw_pause_us = stats.stw_pause_us;
+        rec.dispatch.delete_time_us = stats.delete_time_us;
+        rec.dispatch.total_time_us = stats.total_time_us;
+        (void)logger_.enqueue(rec);
     }
     return stats;
 }
@@ -1082,24 +1398,38 @@ bool Collector::collect_async() {
     }
 
 #if defined(_WIN32)
+    const std::uint16_t tenuring_threshold = logger_.tenuring_threshold();
     const std::uint64_t start_us = now_us();
+    std::uint64_t cid = 0;
+    std::uint64_t suspend_us = 0;
+    std::uint64_t snap_us = 0;
+    std::size_t threads_snapshotted = 0;
+    std::size_t adopted_objects = 0;
     WinSnapshot* snap = nullptr;
     {
         std::lock_guard<std::mutex> track_lock(track_mutex_);
         volatile int sp_floor_marker = 0;
         const std::uint64_t stw_start = now_us();
         prepare_and_suspend(snapshot_session_, reinterpret_cast<std::uintptr_t>(&sp_floor_marker));
+        const std::uint64_t suspend_done = now_us();
+        suspend_us = suspend_done - stw_start;
+        threads_snapshotted = snapshot_session_.count;
 
         AllocHeader* adopted_shards[kNumIntakeShards]{};
         for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
             adopted_shards[i] = intake_shards_[i].stack.take_all();
         }
+        cid = cycle_counter_.fetch_add(1, std::memory_order_acq_rel);
+        alloc_cycle_.store(static_cast<std::uint32_t>(cid + 1), std::memory_order_relaxed);
+
+        const std::uint64_t snap_start = now_us();
         snap = capture_win_snapshot(track_head_, adopted_shards, kNumIntakeShards,
                                     snapshot_session_, global_ranges_, global_range_count_,
                                     config_.scan_globals, explicit_roots_, start_us, stw_start);
         resume_and_cleanup(snapshot_session_);
+        snap_us = now_us() - snap_start;
         for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
-            splice_adopted_locked(adopted_shards[i]);
+            adopted_objects += splice_adopted_locked(adopted_shards[i]);
         }
     }
     if (snap == nullptr) {
@@ -1107,10 +1437,33 @@ bool Collector::collect_async() {
         return false;
     }
 
-    reaper_thread_ = std::thread([this, snap]() noexcept {
+    if (logger_.level() != GcLogLevel::Off) {
+        GcLogRecord rec{};
+        rec.kind = GcLogEventKind::Pause;
+        rec.pause.cycle_id = cid;
+        rec.pause.uptime_us = uptime_us();
+        rec.pause.is_async = true;
+        rec.pause.threads_snapshotted = threads_snapshotted;
+        rec.pause.adopted_objects = adopted_objects;
+        rec.pause.suspend_us = suspend_us;
+        rec.pause.fork_us = snap_us;
+        rec.pause.stw_pause_us = snap->stw_pause_us;
+        (void)logger_.enqueue(rec);
+    }
+
+    reaper_thread_ = std::thread([this, snap, cid, suspend_us, snap_us,
+                                  threads_snapshotted, adopted_objects,
+                                  tenuring_threshold]() noexcept {
+        const std::uint64_t trace_start = now_us();
         CollectionStats stats{};
+        stats.cycle_id = cid;
         stats.child_pid = current_process_id();
+        stats.suspend_us = suspend_us;
+        stats.fork_us = snap_us;
         stats.stw_pause_us = snap->stw_pause_us;
+        stats.threads_snapshotted = threads_snapshotted;
+        stats.adopted_objects = adopted_objects;
+        GenStatsAccum gen{};
         const std::size_t count = snap->entries.size;
         if (count > 0) {
             VmVec<std::uint8_t> marked{};
@@ -1136,8 +1489,11 @@ bool Collector::collect_async() {
                     }
                 }
                 for (std::size_t i = 0; i < count; ++i) {
-                    if (marked.data[i] == 0) {
-                        AllocHeader* hdr = snap->entries.data[i].hdr;
+                    AllocHeader* hdr = snap->entries.data[i].hdr;
+                    const bool survived = (marked.data[i] != 0);
+                    accumulate_gen_stats(gen, hdr->birth_cycle, hdr->block_size,
+                                         cid, tenuring_threshold, survived);
+                    if (!survived) {
                         std::uint8_t exp = static_cast<std::uint8_t>(AllocState::Active);
                         if (hdr->state.compare_exchange_strong(
                                 exp, static_cast<std::uint8_t>(AllocState::PendingDelete),
@@ -1153,6 +1509,8 @@ bool Collector::collect_async() {
             marked.free_all();
             worklist.free_all();
         }
+        stats.trace_time_us = now_us() - trace_start;
+        apply_gen_stats(stats, gen);
         stats.total_time_us = now_us() - snap->start_us;
         snap->release();
         const std::size_t allocs = allocator_.alloc_count();
@@ -1162,11 +1520,33 @@ bool Collector::collect_async() {
             std::lock_guard<std::mutex> lock(stats_mutex_);
             last_stats_ = stats;
         }
+        if (logger_.level() != GcLogLevel::Off) {
+            GcLogRecord rec{};
+            rec.kind = GcLogEventKind::Trace;
+            rec.trace.cycle_id = stats.cycle_id;
+            rec.trace.uptime_us = uptime_us();
+            rec.trace.child_pid = stats.child_pid;
+            rec.trace.tenuring_threshold = tenuring_threshold;
+            rec.trace.trace_time_us = stats.trace_time_us;
+            rec.trace.collected_objects = stats.collected_objects;
+            rec.trace.bytes_reclaimed = stats.bytes_reclaimed;
+            rec.trace.heap_before_bytes = stats.heap_before_bytes;
+            rec.trace.heap_after_bytes = stats.heap_after_bytes;
+            rec.trace.live_objects = stats.live_objects;
+            rec.trace.eden = stats.eden;
+            rec.trace.survivor = stats.survivor;
+            rec.trace.old_gen = stats.old_gen;
+            rec.trace.promoted_objects = stats.promoted_objects;
+            rec.trace.promoted_bytes = stats.promoted_bytes;
+            rec.trace.age_objects = stats.age_objects;
+            rec.trace.age_bytes = stats.age_bytes;
+            (void)logger_.enqueue(rec);
+        }
         collecting_.store(false, std::memory_order_release);
     });
     return true;
 #else
-    const ForkCycle cycle = start_fork_cycle();
+    const ForkCycle cycle = start_fork_cycle(true);
     if (!cycle.valid) {
         collecting_.store(false, std::memory_order_release);
         return false;
@@ -1188,10 +1568,19 @@ void Collector::wait_for_collection() {
 }
 
 std::size_t Collector::process_deletes() noexcept {
+    return process_deletes_impl(true, nullptr);
+}
+
+std::size_t Collector::process_deletes_impl(bool emit_log, std::uint64_t* out_delete_us) noexcept {
     AllocHeader* list = pending_deletes_.take_all();
     if (list == nullptr) {
+        if (out_delete_us != nullptr) {
+            *out_delete_us = 0;
+        }
         return 0;
     }
+
+    const std::uint64_t delete_start = now_us();
 
     // Unlink all dead headers while holding track_mutex_, then release the lock
     // before invoking user destructors so destructors may safely call collect(),
@@ -1219,10 +1608,32 @@ std::size_t Collector::process_deletes() noexcept {
     // Publish reclaimed slots back to central batch lists so worker TLABs can
     // reuse them immediately without extra slab mmaps.
     allocator_.flush_thread_cache();
+
+    const std::uint64_t delete_us = now_us() - delete_start;
+    if (out_delete_us != nullptr) {
+        *out_delete_us = delete_us;
+    }
+    if (emit_log && deleted > 0 && logger_.level() != GcLogLevel::Off) {
+        const std::uint64_t cur = cycle_counter_.load(std::memory_order_acquire);
+        const std::uint64_t cid = cur > 0 ? (cur - 1) : 0;
+        GcLogRecord rec{};
+        rec.kind = GcLogEventKind::Dispatch;
+        rec.dispatch.cycle_id = cid;
+        rec.dispatch.uptime_us = uptime_us();
+        rec.dispatch.is_cycle_complete = false;
+        rec.dispatch.deleted_objects = deleted;
+        rec.dispatch.live_objects = allocator_.alloc_count();
+        rec.dispatch.delete_time_us = delete_us;
+        (void)logger_.enqueue(rec);
+    }
     return deleted;
 }
 
 std::size_t Collector::drain_all() noexcept {
+    return drain_all_impl(false);
+}
+
+std::size_t Collector::drain_all_impl(bool is_exit) noexcept {
     wait_for_collection();
 
     bool expected = false;
@@ -1232,11 +1643,16 @@ std::size_t Collector::drain_all() noexcept {
         return 0;
     }
 
+    const std::uint16_t tenuring_threshold = logger_.tenuring_threshold();
+    const std::uint64_t drain_start = now_us();
+    const std::uint64_t cur_cycle = cycle_counter_.load(std::memory_order_acquire);
+    GenStatsAccum gen{};
+
     constexpr std::size_t kMaxDrainPasses = 64;
     std::size_t total_drained = 0;
 
     for (std::size_t pass = 0; pass < kMaxDrainPasses; ++pass) {
-        const std::size_t from_pending = process_deletes();
+        const std::size_t from_pending = process_deletes_impl(false, nullptr);
         total_drained += from_pending;
 
         AllocHeader* list = nullptr;
@@ -1244,7 +1660,7 @@ std::size_t Collector::drain_all() noexcept {
             std::lock_guard<std::mutex> track_lock(track_mutex_);
             for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
                 AllocHeader* adopted = intake_shards_[i].stack.take_all();
-                splice_adopted_locked(adopted);
+                (void)splice_adopted_locked(adopted);
             }
             list = track_head_;
             track_head_ = nullptr;
@@ -1270,6 +1686,8 @@ std::size_t Collector::drain_all() noexcept {
                         static_cast<std::uint8_t>(AllocState::PendingDelete),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
+                    accumulate_gen_stats(gen, hdr->birth_cycle, hdr->block_size,
+                                         cur_cycle, tenuring_threshold, false);
                     if (hdr->desc != nullptr && hdr->desc->destroy != nullptr &&
                         hdr->payload != nullptr) {
                         hdr->desc->destroy(hdr->payload);
@@ -1285,6 +1703,27 @@ std::size_t Collector::drain_all() noexcept {
         }
 
         allocator_.flush_thread_cache();
+    }
+
+    const std::uint64_t drain_us = now_us() - drain_start;
+    if (total_drained > 0) {
+        const std::uint64_t cid = cycle_counter_.fetch_add(1, std::memory_order_acq_rel);
+        alloc_cycle_.store(static_cast<std::uint32_t>(cid + 1), std::memory_order_relaxed);
+        if (logger_.level() != GcLogLevel::Off) {
+            GcLogRecord rec{};
+            rec.kind = GcLogEventKind::Drain;
+            rec.drain.cycle_id = cid;
+            rec.drain.uptime_us = uptime_us();
+            rec.drain.is_exit = is_exit;
+            rec.drain.drained_objects = total_drained;
+            rec.drain.heap_before_bytes =
+                gen.eden.before_bytes + gen.survivor.before_bytes + gen.old_gen.before_bytes;
+            rec.drain.drain_time_us = drain_us;
+            rec.drain.eden = gen.eden;
+            rec.drain.survivor = gen.survivor;
+            rec.drain.old_gen = gen.old_gen;
+            (void)logger_.enqueue(rec);
+        }
     }
 
     collecting_.store(false, std::memory_order_release);

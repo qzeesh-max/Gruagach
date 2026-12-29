@@ -644,6 +644,8 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
     hdr->size_class = size_class;
     // Relaxed: published to the collector with acq_rel via intake_shards_.push().
     hdr->state.store(static_cast<std::uint8_t>(AllocState::Active), std::memory_order_relaxed);
+    hdr->reserved_flags = 0;
+    hdr->birth_cycle = 0;
     hdr->intake_next = nullptr;
     hdr->delete_next = nullptr;
     hdr->track_next = nullptr;

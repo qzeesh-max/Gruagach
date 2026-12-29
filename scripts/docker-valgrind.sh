@@ -60,6 +60,20 @@ exec docker run --rm \
                 "/tmp/gruagach-valgrind-build/$t"
         done
 
+        echo "--- valgrind: test_gc_exit_drain (GRUAGACH_GC_LOG=trace) ---"
+        GRUAGACH_GC_LOG=trace valgrind \
+            --leak-check=full \
+            --show-leak-kinds=all \
+            --errors-for-leak-kinds=all \
+            --track-origins=yes \
+            --error-exitcode=1 \
+            --log-file=/tmp/vg_gc_log.txt \
+            /tmp/gruagach-valgrind-build/test_gc_exit_drain 2>/tmp/gc_log_stderr.txt
+        cat /tmp/vg_gc_log.txt
+        grep -q "Pause Full (Exit Drain)" /tmp/gc_log_stderr.txt
+        echo "Verified async GC log flushed cleanly on exit:"
+        cat /tmp/gc_log_stderr.txt
+
         echo ""
         echo "=== 2. LeakSanitizer (ALL 11 test suites + demo) ==="
         cmake -S /workspace -B /tmp/gruagach-lsan-build -G Ninja \

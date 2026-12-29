@@ -1,6 +1,7 @@
 #include "gruagach/gruagach.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -57,9 +58,18 @@ struct Node {
     (void)root;
 }
 
-int main() {
+int main(int argc, char** argv) {
     std::printf("Gruagach C++26 Reflection GC Demo (main pid=%lld)\n",
                 static_cast<long long>(gruagach::current_process_id()));
+
+    auto& gc = gruagach::Collector::instance();
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--gc-log") == 0) {
+            gc.set_log_level(gruagach::GcLogLevel::Info);
+        } else if (std::strncmp(argv[i], "--gc-log=", 9) == 0) {
+            gc.set_log_level(gruagach::parse_gc_log_level_env(argv[i] + 9));
+        }
+    }
 
     // 1. Inspect the compile-time reflected layout descriptor of Node.
     const auto& desc = gruagach::descriptor_of<Node>();
@@ -69,8 +79,6 @@ int main() {
     for (std::size_t i = 0; i < desc.ptr_offset_count; ++i) {
         std::printf("  ptr_offset[%zu] = +%zu bytes\n", i, desc.ptr_offsets[i]);
     }
-
-    auto& gc = gruagach::Collector::instance();
 
     // 2. Live-root + unreachable-cycle phase in its own frame so temporaries pop on return.
     run_live_root_phase(gc);

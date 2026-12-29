@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gruagach/allocator.hpp"
+#include "gruagach/gc_log.hpp"
 #include "gruagach/reflection.hpp"
 #include "gruagach/thread_snapshot.hpp"
 #include "gruagach/treiber_stack.hpp"
@@ -21,15 +22,34 @@ struct CollectorConfig {
     bool scan_globals = true;
     std::size_t auto_collect_threshold_bytes = 0;  // 0 = manual collection
     bool drain_on_exit = true;
+    GcLogConfig log{};
 };
 
 struct CollectionStats {
+    static constexpr std::size_t kAgeBuckets = kGcAgeBuckets;
+
+    std::uint64_t cycle_id = 0;
     std::size_t live_objects = 0;
     std::size_t collected_objects = 0;
     std::size_t bytes_reclaimed = 0;
+    std::size_t heap_before_bytes = 0;
+    std::size_t heap_after_bytes = 0;
+    std::size_t threads_snapshotted = 0;
+    std::size_t adopted_objects = 0;
+    std::uint64_t suspend_us = 0;
+    std::uint64_t fork_us = 0;
     std::uint64_t stw_pause_us = 0;
+    std::uint64_t trace_time_us = 0;
+    std::uint64_t delete_time_us = 0;
     std::uint64_t total_time_us = 0;
     std::int64_t child_pid = -1;
+    GenerationCounters eden{};
+    GenerationCounters survivor{};
+    GenerationCounters old_gen{};
+    std::size_t promoted_objects = 0;
+    std::size_t promoted_bytes = 0;
+    std::array<std::size_t, kAgeBuckets> age_objects{};
+    std::array<std::size_t, kAgeBuckets> age_bytes{};
 };
 
 class Collector {
@@ -44,7 +64,13 @@ public:
     Collector& operator=(const Collector&) = delete;
 
     void configure(const CollectorConfig& config) noexcept;
+    void set_log_level(GcLogLevel level) noexcept;
+    void flush_logs() noexcept;
+    std::uint64_t dropped_log_count() const noexcept;
     const CollectorConfig& config() const noexcept { return config_; }
+    std::uint64_t cycle_count() const noexcept {
+        return cycle_counter_.load(std::memory_order_acquire);
+    }
 
     // Lock-free allocation on the managed mmap-backed heap.
     void* allocate(std::size_t size,
@@ -106,20 +132,32 @@ private:
     struct ForkCycle {
         std::int64_t pid = -1;
         int read_fd = -1;
+        std::uint64_t cycle_id = 0;
         std::uint64_t start_us = 0;
+        std::uint64_t suspend_us = 0;
+        std::uint64_t fork_us = 0;
         std::uint64_t stw_pause_us = 0;
+        std::size_t threads_snapshotted = 0;
+        std::size_t adopted_objects = 0;
+        std::uint16_t tenuring_threshold = 4;
+        bool is_async = false;
         bool valid = false;
     };
 
-    ForkCycle start_fork_cycle() noexcept;
-    void splice_adopted_locked(AllocHeader* adopted) noexcept;
+    ForkCycle start_fork_cycle(bool is_async) noexcept;
+    std::size_t splice_adopted_locked(AllocHeader* adopted) noexcept;
     void unlink_locked(AllocHeader* hdr) noexcept;
     CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
+    std::size_t process_deletes_impl(bool emit_log, std::uint64_t* out_delete_us) noexcept;
+    std::size_t drain_all_impl(bool is_exit) noexcept;
+    std::uint64_t uptime_us() const noexcept;
 
 #if !defined(_WIN32)
     [[gnu::noinline]] void run_child_collector(int write_fd,
                                                AllocHeader* const* adopted_shards,
-                                               std::size_t shard_count) const noexcept;
+                                               std::size_t shard_count,
+                                               std::uint64_t cycle_id,
+                                               std::uint16_t tenuring_threshold) const noexcept;
 #endif
 
     struct alignas(64) IntakeShard {
@@ -150,7 +188,11 @@ private:
 
     alignas(64) std::atomic<std::size_t> pending_delete_count_{0};
     alignas(64) std::atomic<bool> collecting_{false};
+    alignas(64) std::atomic<std::uint64_t> cycle_counter_{0};
+    std::atomic<std::uint32_t> alloc_cycle_{0};
+    std::uint64_t start_time_us_ = 0;
 
+    AsyncGcLogger logger_{};
     std::mutex reaper_mutex_{};
     std::thread reaper_thread_{};
 

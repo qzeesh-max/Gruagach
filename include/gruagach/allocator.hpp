@@ -29,6 +29,8 @@ struct alignas(16) AllocHeader {
     std::size_t block_size = 0;
     std::uint8_t size_class = 0;
     std::atomic<std::uint8_t> state{static_cast<std::uint8_t>(AllocState::Active)};
+    std::uint16_t reserved_flags = 0;
+    std::uint32_t birth_cycle = 0;
 
     // Intrusive links for lock-free stacks, TLAB batch lists, and coordinator live list.
     AllocHeader* intake_next = nullptr;
@@ -38,6 +40,8 @@ struct alignas(16) AllocHeader {
     AllocHeader* track_next = nullptr;
     AllocHeader* track_prev = nullptr;
 };
+
+static_assert(sizeof(AllocHeader) == 96, "AllocHeader must fit in 96 bytes without growth");
 
 struct SlabChunk {
     SlabChunk* next = nullptr;
