@@ -1,0 +1,186 @@
+#pragma once
+
+#include "gruagach/allocator.hpp"
+#include "gruagach/reflection.hpp"
+#include "gruagach/thread_snapshot.hpp"
+#include "gruagach/treiber_stack.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <sys/types.h>
+#include <thread>
+#include <type_traits>
+
+namespace gruagach {
+
+struct CollectorConfig {
+    bool scan_globals = true;
+    std::size_t auto_collect_threshold_bytes = 0;  // 0 = manual collection
+};
+
+struct CollectionStats {
+    std::size_t live_objects = 0;
+    std::size_t collected_objects = 0;
+    std::size_t bytes_reclaimed = 0;
+    std::uint64_t stw_pause_us = 0;
+    std::uint64_t total_time_us = 0;
+    pid_t child_pid = -1;
+};
+
+class Collector {
+public:
+    static constexpr std::size_t kMaxGlobalRanges = 16;
+    static constexpr std::size_t kMaxExplicitRoots = 1024;
+
+    static Collector& instance() noexcept;
+
+    Collector(const Collector&) = delete;
+    Collector& operator=(const Collector&) = delete;
+
+    void configure(const CollectorConfig& config) noexcept;
+    const CollectorConfig& config() const noexcept { return config_; }
+
+    // Lock-free allocation on the managed mmap-backed heap.
+    void* allocate(std::size_t size,
+                   std::size_t alignment,
+                   const TypeDescriptor* desc) noexcept;
+
+    // Called from placement operator delete when a constructor throws.
+    void abort_allocation(void* payload) noexcept;
+
+    // Runs a synchronous fork-based collection and dispatches deletes on the
+    // calling (main) process before returning.
+    CollectionStats collect();
+
+    // Captures a quick STW snapshot, forks a child tracer, immediately resumes
+    // peer threads, and spawns a lightweight reaper thread to enqueue dead
+    // objects onto the lock-free pending_deletes_ Treiber stack.
+    // Call wait_for_collection() and process_deletes() on the main process.
+    bool collect_async();
+
+    // Joins the async reaper thread if an async collection is in flight.
+    void wait_for_collection();
+
+    // Must be called on the main process. Drains pending_deletes_, executes
+    // object destructors, and returns memory to the slab allocator.
+    std::size_t process_deletes() noexcept;
+
+    // Lock-free explicit root registration.
+    bool add_root(void** slot) noexcept;
+    void remove_root(void** slot) noexcept;
+
+    std::size_t live_object_count() const noexcept {
+        return allocator_.alloc_count();
+    }
+
+    std::size_t bytes_allocated() const noexcept {
+        return allocator_.bytes_allocated();
+    }
+
+    std::size_t pending_delete_count() const noexcept {
+        return pending_delete_count_.load(std::memory_order_acquire);
+    }
+
+    bool is_collecting() const noexcept {
+        return collecting_.load(std::memory_order_acquire);
+    }
+
+    CollectionStats last_stats() const noexcept;
+
+private:
+    Collector() noexcept;
+    ~Collector() noexcept;
+
+    struct ForkCycle {
+        pid_t pid = -1;
+        int read_fd = -1;
+        std::uint64_t start_us = 0;
+        std::uint64_t stw_pause_us = 0;
+        bool valid = false;
+    };
+
+    ForkCycle start_fork_cycle() noexcept;
+    void splice_adopted_locked(AllocHeader* adopted) noexcept;
+    void unlink_locked(AllocHeader* hdr) noexcept;
+    CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
+
+    [[gnu::noinline]] void run_child_collector(int write_fd, AllocHeader* adopted) const noexcept;
+
+    CollectorConfig config_{};
+    SlabAllocator allocator_{};
+
+    // Mutators push newly allocated headers here without locking.
+    TreiberStack<AllocHeader, &AllocHeader::intake_next> intake_stack_{};
+
+    // Forked collector reaper pushes unreachable headers here for the main
+    // process to destroy and reclaim.
+    TreiberStack<AllocHeader, &AllocHeader::delete_next> pending_deletes_{};
+
+    std::mutex track_mutex_{};
+    AllocHeader* track_head_ = nullptr;
+
+    std::array<std::atomic<void**>, kMaxExplicitRoots> explicit_roots_{};
+
+    // Pre-populated before fork() so STW and child never invoke dyld.
+    MemoryRange global_ranges_[kMaxGlobalRanges]{};
+    std::size_t global_range_count_ = 0;
+
+    // Pre-allocated snapshot buffers to avoid heap allocation during STW.
+    SnapshotSession snapshot_session_{};
+
+    alignas(64) std::atomic<std::size_t> pending_delete_count_{0};
+    alignas(64) std::atomic<bool> collecting_{false};
+
+    std::mutex reaper_mutex_{};
+    std::thread reaper_thread_{};
+
+    mutable std::mutex stats_mutex_{};
+    CollectionStats last_stats_{};
+};
+
+// RAII explicit root wrapper for storing a GC-managed pointer outside scanned
+// stacks/globals or guaranteeing rooting across arbitrary lifetimes.
+template <typename T>
+class GcRoot {
+public:
+    explicit GcRoot(T* ptr = nullptr) noexcept : ptr_(ptr) {
+        registered_ = Collector::instance().add_root(reinterpret_cast<void**>(&ptr_));
+    }
+
+    ~GcRoot() noexcept {
+        if (registered_) {
+            Collector::instance().remove_root(reinterpret_cast<void**>(&ptr_));
+        }
+    }
+
+    GcRoot(const GcRoot&) = delete;
+    GcRoot& operator=(const GcRoot&) = delete;
+    GcRoot(GcRoot&&) = delete;
+    GcRoot& operator=(GcRoot&&) = delete;
+
+    GcRoot& operator=(T* ptr) noexcept {
+        ptr_ = ptr;
+        return *this;
+    }
+
+    [[nodiscard]] T* get() const noexcept { return ptr_; }
+    [[nodiscard]] T* operator->() const noexcept { return ptr_; }
+
+    template <typename U = T>
+        requires (!std::is_void_v<U>)
+    [[nodiscard]] U& operator*() const noexcept {
+        return *ptr_;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    [[nodiscard]] operator T*() const noexcept { return ptr_; }
+
+private:
+    T* ptr_ = nullptr;
+    bool registered_ = false;
+};
+
+}  // namespace gruagach

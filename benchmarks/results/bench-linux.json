@@ -1,0 +1,68 @@
+{
+  "meta": {
+    "os": "Linux",
+    "arch": "arm64",
+    "compiler": "GCC 16.2.0",
+    "build_mode": "Release",
+    "hw_threads": 6
+  },
+  "alloc_small": [
+    {"label": "gc_new_and_collect", "objects": 50000, "avg_ms": 7.95084, "ops_per_sec": 6.28864e+06, "ns_per_op": 159.017},
+    {"label": "raw_new_delete", "objects": 50000, "avg_ms": 1.1774, "ops_per_sec": 4.24664e+07, "ns_per_op": 23.548},
+    {"label": "make_unique", "objects": 50000, "avg_ms": 1.17884, "ops_per_sec": 4.24147e+07, "ns_per_op": 23.5767},
+    {"label": "make_shared", "objects": 50000, "avg_ms": 1.34228, "ops_per_sec": 3.72502e+07, "ns_per_op": 26.8455}
+  ],
+  "alloc_large": [
+    {"label": "gc_new_large_mmap", "objects": 256, "avg_ms": 1.69398, "ops_per_sec": 151123, "ns_per_op": 6617.11},
+    {"label": "raw_new_delete_large", "objects": 256, "avg_ms": 0.918147, "ops_per_sec": 278823, "ns_per_op": 3586.51}
+  ],
+  "stack_contention": [
+    {"threads": 1, "total_ops": 200000, "treiber_ops_per_sec": 3.35922e+08, "mutex_ops_per_sec": 2.20154e+08, "treiber_ns_per_op": 2.97688, "mutex_ns_per_op": 4.54227, "speedup": 1.52585},
+    {"threads": 4, "total_ops": 800000, "treiber_ops_per_sec": 3.06862e+08, "mutex_ops_per_sec": 3.00909e+07, "treiber_ns_per_op": 3.25879, "mutex_ns_per_op": 33.2326, "speedup": 10.1978}
+  ],
+  "heap_scaling": [
+    {"live_objects": 1000, "stw_p50_us": 72, "stw_p95_us": 79.8, "stw_max_us": 81, "total_p50_us": 249, "total_p95_us": 260.6, "trace_objs_per_sec": 4.01606e+06},
+    {"live_objects": 10000, "stw_p50_us": 76, "stw_p95_us": 91.2, "stw_max_us": 92, "total_p50_us": 1026, "total_p95_us": 1192.2, "trace_objs_per_sec": 9.74659e+06},
+    {"live_objects": 50000, "stw_p50_us": 91, "stw_p95_us": 121.8, "stw_max_us": 129, "total_p50_us": 5002, "total_p95_us": 5716.6, "trace_objs_per_sec": 9.996e+06},
+    {"live_objects": 100000, "stw_p50_us": 125, "stw_p95_us": 141.8, "stw_max_us": 144, "total_p50_us": 12834, "total_p95_us": 15976.6, "trace_objs_per_sec": 7.7918e+06}
+  ],
+  "sync_vs_async": {
+    "live_objects": 50000,
+    "cycles": 10,
+    "sync_wall_ms": 58.2152,
+    "async_wall_ms": 49.4226,
+    "sync_mutator_iters_per_sec": 171.777,
+    "async_mutator_iters_per_sec": 202.337,
+    "sync_pause_p50_us": 5047.29,
+    "async_stw_p50_us": 114
+  },
+  "mt_scaling": [
+    {"threads": 1, "alloc_ops_per_sec": 110973, "stw_p50_us": 304, "stw_max_us": 373, "collected_objects": 56896},
+    {"threads": 2, "alloc_ops_per_sec": 221414, "stw_p50_us": 313, "stw_max_us": 337, "collected_objects": 12160},
+    {"threads": 4, "alloc_ops_per_sec": 445023, "stw_p50_us": 333, "stw_max_us": 375, "collected_objects": 24768},
+    {"threads": 8, "alloc_ops_per_sec": 909091, "stw_p50_us": 695, "stw_max_us": 1484, "collected_objects": 55072}
+  ],
+  "cyclic_reclamation": {
+    "nodes": 10000,
+    "avg_ms": 1.0699,
+    "objs_per_sec": 9.34671e+06,
+    "bytes_reclaimed": 2560000
+  },
+  "stack_realistic": [
+    {"threads": 1, "treiber_ops_per_sec": 3.30374e+07, "mutex_ops_per_sec": 3.00769e+07, "treiber_p99_ns": 21, "mutex_p99_ns": 21, "treiber_fairness": 1, "mutex_fairness": 1, "speedup": 1.09843},
+    {"threads": 4, "treiber_ops_per_sec": 3.16616e+07, "mutex_ops_per_sec": 2.02553e+07, "treiber_p99_ns": 21, "mutex_p99_ns": 1973.47, "treiber_fairness": 3.80364, "mutex_fairness": 1.01367, "speedup": 1.56312}
+  ],
+  "tlab_mt_alloc_burst": [
+    {"threads": 1, "total_objects": 25000, "gc_ops_per_sec": 9.56377e+06, "gc_ns_per_op": 104.561, "raw_ops_per_sec": 3.4112e+07, "raw_ns_per_op": 29.3152, "shared_ops_per_sec": 3.23895e+07, "shared_ns_per_op": 30.8742, "gc_scaling_vs_1t": 1},
+    {"threads": 2, "total_objects": 50000, "gc_ops_per_sec": 6.85059e+06, "gc_ns_per_op": 145.973, "raw_ops_per_sec": 6.38778e+07, "raw_ns_per_op": 15.6549, "shared_ops_per_sec": 6.21571e+07, "shared_ns_per_op": 16.0883, "gc_scaling_vs_1t": 0.716307},
+    {"threads": 4, "total_objects": 100000, "gc_ops_per_sec": 6.21789e+06, "gc_ns_per_op": 160.826, "raw_ops_per_sec": 1.11498e+08, "raw_ns_per_op": 8.96879, "shared_ops_per_sec": 1.21163e+08, "shared_ns_per_op": 8.25331, "gc_scaling_vs_1t": 0.650151},
+    {"threads": 8, "total_objects": 200000, "gc_ops_per_sec": 5.72534e+06, "gc_ns_per_op": 174.662, "raw_ops_per_sec": 1.19473e+08, "raw_ns_per_op": 8.37006, "shared_ops_per_sec": 1.06323e+08, "shared_ns_per_op": 9.40528, "gc_scaling_vs_1t": 0.598649}
+  ],
+  "mixed_size_workload": {
+    "total_objects": 10032,
+    "avg_ms": 8.3712,
+    "ops_per_sec": 1.19839e+06,
+    "stw_p50_us": 295,
+    "bytes_reclaimed": 45723648
+  }
+}

@@ -1,0 +1,84 @@
+# Gruagach
+
+A **C++26 reflection-powered**, **fork-based**, **conservative-root / precise-heap** garbage collector for **macOS** and **Linux** (ARM64 & x86_64) built with GCC 16 (`-std=c++26 -freflection`).
+
+## Design Overview
+
+- **C++26 Reflection Layout Discovery (`include/gruagach/reflection.hpp`)**: Uses `<meta>` (`^^T`, `std::meta::nonstatic_data_members_of`, `std::meta::bases_of`, `std::meta::annotations_of_with_type`, `std::define_static_array`) to build compile-time `TypeDescriptor` tables for every managed type—including private members, inherited bases (multiple and skipping virtual bases), nested structs, fixed/multi-dimensional arrays, `std::array`, `std::atomic<T*>`, `std::vector`, and `std::optional` (while skipping unannotated raw pointers).
+- **Managed Pointer Identification (`include/gruagach/annotations.hpp`)**:
+  - `GC_MANAGED`: wraps the C++26 annotation `[[= ::gruagach::detail::managed_ptr_annotation]]` to tag raw pointers, `std::atomic<T*>`, `std::vector<T*>`, or `std::optional<T*>` members.
+  - `GC_PTR(T)` (`gruagach::GcPtr<T>`): zero-overhead single-pointer wrapper whose internal pointer is annotated with `GC_MANAGED`.
+- **Tagged `operator new` (`include/gruagach/new_operator.hpp`)**:
+  - `new (gruagach::gc_tag<T>) T(...)` or `GC_NEW(T, ...)` registers the allocation with its compile-time reflected `TypeDescriptor`.
+  - `gruagach::Collectable` non-templated mixin powered by C++23/26 explicit object parameters ("deducing `this`") provides `gc_descriptor()`, `gc_type_name()`, `gc_ptr()`, `gc_clone()`, and fluent `gc_tap()` with zero template boilerplate and without hiding global `operator new` / `operator delete` overloads.
+  - Placement `operator delete` marks failed constructions `Aborted` so destructors never run for throwing constructors.
+- **Lock-Free Allocator, TLABs & Queues (`include/gruagach/treiber_stack.hpp`, `include/gruagach/allocator.hpp`)**:
+  - Uses a 64-bit tagged-pointer intrusive `TreiberStack` (48-bit pointer + 16-bit ABA generation counter) because 128-bit `std::atomic` is not lock-free on GCC 16 ARM64, with stack-local jittered exponential CAS backoff (`isb` on ARM64, `pause` on x86_64) invoked only on CAS failure.
+  - `mmap`-backed `SlabAllocator` with **per-thread slab caches (TLABs)** for zero-atomic small-object fast paths, central batch-transfer `TreiberStack` lists (`batch_next`), cache-line-striped stats (`16` stripes), automatic flush on thread exit and `process_deletes()`, and safe allocator-slot rebinding across multiple instances.
+- **Quick Thread Snapshots & Forked Tracing (`include/gruagach/thread_snapshot.hpp`, `src/collector.cpp`)**:
+  - **macOS**: resolves `libpthread` stack bounds *before* calling `thread_suspend`, snapshots thread register states via `thread_get_state` (and `setjmp` for the calling thread with `self_sp_floor` above `run_child_collector`), detaches `intake_stack_`, calls `fork()`, and immediately calls `thread_resume()`.
+  - **Linux**: installs an async-signal-safe `SIGRTMIN + 1` handler that records `ucontext_t` registers and parks peer threads on a private futex, enumerates TIDs lock-free via `SYS_getdents64` on `/proc/self/task` (two-pass to catch mid-spawn threads), resolves stack VMAs via `/proc/self/maps`, discovers writable `PT_LOAD` segments via `dl_iterate_phdr`, forks using raw `SYS_clone` (bypassing glibc `pthread_atfork`/`malloc` locks), and immediately wakes all peers via `FUTEX_WAKE_PRIVATE`.
+  - The forked child performs strictly async-signal-safe, malloc-free tracing (single `mmap` scratch buffer + iterative heapsort + conservative root scan + precise reflection-driven heap graph trace) and streams unreachable `AllocHeader*` pointers over a pipe back to the parent.
+  - The main process drains `pending_deletes_`, executes destructors on the main process, returns memory to the slab allocator, and flushes its TLAB back to central batch lists.
+
+## Build & Test (Native)
+
+```bash
+# Direct CMake (9 unit tests + demo + benchmark)
+cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/homebrew/bin/g++-16
+cmake --build build
+ctest --test-dir build --output-on-failure -V
+./build/gruagach_demo
+
+# Or via helper script (Debug & Release)
+./scripts/build-and-test.sh
+```
+
+## Build & Test on Linux (Docker)
+
+The multi-stage [Dockerfile](Dockerfile) uses the official `gcc:16` image (Debian Trixie) with CMake, Ninja, and Python 3:
+
+- `toolchain`: base build/test/coverage/benchmark container used by `scripts/docker-*.sh`.
+- `gruagach-linux`: standalone image with Debug and Release builds precompiled inside `/opt/gruagach/`.
+
+```bash
+# Build and run Debug + Release tests and demo on Linux using your working tree
+./scripts/docker-test.sh
+
+# Pass options through to build-and-test.sh (e.g., Release only)
+./scripts/docker-test.sh --mode release
+
+# Build the standalone gruagach-linux image and run it
+./scripts/docker-build.sh
+docker run --rm gruagach-linux
+
+# Open an interactive shell inside the GCC 16 Linux container
+./scripts/docker-shell.sh
+```
+
+## Code Coverage
+
+Coverage uses GCC `gcov` JSON v2 output and instruments forked child collector tracing cleanly via `__gcov_reset()` / `__gcov_dump()` under `-DGRUAGACH_COVERAGE=1` (off by default in production builds).
+
+```bash
+# macOS coverage (writes JSON summary + optional minimum gate)
+./scripts/coverage.sh --min-line-cov 88 --json-out benchmarks/results/coverage-macos.json
+
+# Linux coverage inside Docker
+./scripts/docker-coverage.sh --min-line-cov 88 --json-out benchmarks/results/coverage-linux.json
+```
+
+Latest unit-test coverage across 9 test suites (including deducing-`this` CRTP hierarchies and adversarial stress tests):
+- **macOS (`Darwin arm64`)**: **92.2%** line coverage (`956/1037`), **73.6%** branch, **86.6%** function (`treiber_stack.hpp`: 97.5%, `allocator.cpp`: 98.5%, `new_operator.hpp`: 91.5%).
+- **Linux (`Linux aarch64`)**: **91.8%** line coverage (`1057/1152`), **72.5%** branch, **87.2%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 98.5%, `new_operator.hpp`: 91.5%).
+
+## Performance & Comparative Benchmarks
+
+`benchmarks/bench_gc.cpp` runs 10 benchmarks comparing Gruagach against `new`/`delete`, `std::make_unique`, `std::make_shared`, and a `std::mutex` stack—covering tight and realistic-work `TreiberStack` contention (with p99 latency and fairness), TLAB multithreaded allocation bursts, forked GC heap scaling (`1k`–`100k` live objects), sync vs async pauses, multithreaded GC scaling (`1`–`8` threads), dense cyclic reclamation (`10k` nodes), and mixed-size workloads (`32B`–`32KB`).
+
+```bash
+# Run Release benchmarks on both macOS and Linux (Docker) and generate comparison report
+./scripts/run-benchmarks.sh
+```
+
+See the full gathered statistics and macOS (10 cores) vs Linux (6 vCPUs) comparison in [benchmarks/results/comparison-report.md](benchmarks/results/comparison-report.md).

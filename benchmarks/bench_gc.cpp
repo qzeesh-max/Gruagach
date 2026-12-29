@@ -1,0 +1,1095 @@
+#include "gruagach/gruagach.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+template <typename T>
+inline void do_not_optimize(const T& value) noexcept {
+    asm volatile("" : : "r,m"(value) : "memory");
+}
+
+inline double elapsed_ms(Clock::time_point a, Clock::time_point b) noexcept {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+inline double elapsed_us(Clock::time_point a, Clock::time_point b) noexcept {
+    return std::chrono::duration<double, std::micro>(b - a).count();
+}
+
+template <typename T>
+double percentile(std::vector<T> vals, double p) {
+    if (vals.empty()) {
+        return 0.0;
+    }
+    std::sort(vals.begin(), vals.end());
+    const double idx = p * static_cast<double>(vals.size() - 1);
+    const std::size_t lo = static_cast<std::size_t>(idx);
+    const std::size_t hi = std::min(lo + 1, vals.size() - 1);
+    const double frac = idx - static_cast<double>(lo);
+    return static_cast<double>(vals[lo]) * (1.0 - frac) + static_cast<double>(vals[hi]) * frac;
+}
+
+std::string detect_os() {
+#if defined(__APPLE__)
+    return "macOS";
+#elif defined(__linux__)
+    return "Linux";
+#else
+    return "Unknown";
+#endif
+}
+
+std::string detect_arch() {
+#if defined(__aarch64__)
+    return "arm64";
+#elif defined(__x86_64__)
+    return "x86_64";
+#else
+    return "unknown";
+#endif
+}
+
+std::string detect_build_mode() {
+#if defined(NDEBUG)
+    return "Release";
+#else
+    return "Debug";
+#endif
+}
+
+std::string detect_compiler() {
+    std::ostringstream oss;
+    oss << "GCC " << __GNUC__ << "." << __GNUC_MINOR__ << "." << __GNUC_PATCHLEVEL__;
+    return oss.str();
+}
+
+struct SmallObj {
+    std::uint64_t data[8]{};
+    explicit SmallObj(std::uint64_t v) { data[0] = v; }
+};
+
+struct LargeObj {
+    std::byte buf[32 * 1024]{};
+    explicit LargeObj(std::byte v) { buf[0] = v; }
+};
+
+struct LinkNode {
+    std::uint64_t canary = 0x123456789ABCDEF0ULL;
+    GC_PTR(LinkNode) next;
+    std::uint64_t pad[2]{};
+};
+
+struct CycleNode {
+    int id = 0;
+    GC_MANAGED std::vector<CycleNode*> edges;
+    explicit CycleNode(int i) : id(i) {}
+};
+
+struct StackItem {
+    StackItem* next = nullptr;
+    std::uint64_t value = 0;
+};
+
+class MutexStack {
+public:
+    void push(StackItem* node) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        node->next = head_;
+        head_ = node;
+    }
+
+    StackItem* pop() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        StackItem* n = head_;
+        if (n != nullptr) {
+            head_ = n->next;
+            n->next = nullptr;
+        }
+        return n;
+    }
+
+private:
+    std::mutex mu_;
+    StackItem* head_ = nullptr;
+};
+
+[[gnu::noinline]] void scrub_stack() {
+    volatile std::uintptr_t buf[512]{};
+    asm volatile("" : : "r"(buf) : "memory");
+}
+
+struct AllocResult {
+    std::string label;
+    std::size_t objects = 0;
+    double avg_ms = 0.0;
+    double ops_per_sec = 0.0;
+    double ns_per_op = 0.0;
+};
+
+[[gnu::noinline]] void alloc_small_gc_batch(std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        auto* p = GC_NEW(SmallObj, i);
+        do_not_optimize(p);
+    }
+}
+
+[[gnu::noinline]] void alloc_large_gc_batch(std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        auto* p = GC_NEW(LargeObj, static_cast<std::byte>(i & 0xFF));
+        do_not_optimize(p);
+    }
+}
+
+std::vector<AllocResult> bench_alloc_small(gruagach::Collector& gc) {
+    constexpr std::size_t kObjects = 50000;
+    constexpr int kRounds = 5;
+
+    auto run_metric = [&](const char* name, auto&& fn) {
+        // Warmup
+        fn();
+        double total_ms = 0.0;
+        for (int r = 0; r < kRounds; ++r) {
+            const auto t0 = Clock::now();
+            fn();
+            const auto t1 = Clock::now();
+            total_ms += elapsed_ms(t0, t1);
+        }
+        const double avg_ms = total_ms / kRounds;
+        const double ops = (static_cast<double>(kObjects) / (avg_ms / 1000.0));
+        const double ns = (avg_ms * 1e6) / static_cast<double>(kObjects);
+        return AllocResult{name, kObjects, avg_ms, ops, ns};
+    };
+
+    std::vector<AllocResult> out;
+    out.push_back(run_metric("gc_new_and_collect", [&]() {
+        alloc_small_gc_batch(kObjects);
+        scrub_stack();
+        gc.collect();
+    }));
+
+    out.push_back(run_metric("raw_new_delete", [&]() {
+        std::vector<SmallObj*> v;
+        v.reserve(kObjects);
+        for (std::size_t i = 0; i < kObjects; ++i) {
+            v.push_back(new SmallObj(i));
+        }
+        for (auto* p : v) {
+            do_not_optimize(p);
+            delete p;
+        }
+    }));
+
+    out.push_back(run_metric("make_unique", [&]() {
+        std::vector<std::unique_ptr<SmallObj>> v;
+        v.reserve(kObjects);
+        for (std::size_t i = 0; i < kObjects; ++i) {
+            v.push_back(std::make_unique<SmallObj>(i));
+        }
+        do_not_optimize(v.data());
+    }));
+
+    out.push_back(run_metric("make_shared", [&]() {
+        std::vector<std::shared_ptr<SmallObj>> v;
+        v.reserve(kObjects);
+        for (std::size_t i = 0; i < kObjects; ++i) {
+            v.push_back(std::make_shared<SmallObj>(i));
+        }
+        do_not_optimize(v.data());
+    }));
+
+    return out;
+}
+
+std::vector<AllocResult> bench_alloc_large(gruagach::Collector& gc) {
+    constexpr std::size_t kObjects = 256;
+    constexpr int kRounds = 5;
+
+    auto run_metric = [&](const char* name, auto&& fn) {
+        fn();
+        double total_ms = 0.0;
+        for (int r = 0; r < kRounds; ++r) {
+            const auto t0 = Clock::now();
+            fn();
+            const auto t1 = Clock::now();
+            total_ms += elapsed_ms(t0, t1);
+        }
+        const double avg_ms = total_ms / kRounds;
+        const double ops = static_cast<double>(kObjects) / (avg_ms / 1000.0);
+        const double ns = (avg_ms * 1e6) / static_cast<double>(kObjects);
+        return AllocResult{name, kObjects, avg_ms, ops, ns};
+    };
+
+    std::vector<AllocResult> out;
+    out.push_back(run_metric("gc_new_large_mmap", [&]() {
+        alloc_large_gc_batch(kObjects);
+        scrub_stack();
+        gc.collect();
+    }));
+
+    out.push_back(run_metric("raw_new_delete_large", [&]() {
+        std::vector<LargeObj*> v;
+        v.reserve(kObjects);
+        for (std::size_t i = 0; i < kObjects; ++i) {
+            v.push_back(new LargeObj(static_cast<std::byte>(i & 0xFF)));
+        }
+        for (auto* p : v) {
+            do_not_optimize(p);
+            delete p;
+        }
+    }));
+
+    return out;
+}
+
+struct StackBenchResult {
+    int threads = 0;
+    std::size_t total_ops = 0;
+    double treiber_ops_per_sec = 0.0;
+    double mutex_ops_per_sec = 0.0;
+    double treiber_ns_per_op = 0.0;
+    double mutex_ns_per_op = 0.0;
+    double speedup = 0.0;
+};
+
+StackBenchResult bench_stack_contention(int num_threads) {
+    constexpr std::size_t kOpsPerThread = 100000;
+    constexpr int kRounds = 5;
+    const std::size_t total_ops = static_cast<std::size_t>(num_threads) * kOpsPerThread * 2;
+
+    std::vector<StackItem> pool(static_cast<std::size_t>(num_threads) * 16);
+
+    auto measure_treiber = [&]() {
+        gruagach::TreiberStack<StackItem, &StackItem::next> stack;
+        const auto t0 = Clock::now();
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<std::size_t>(num_threads));
+        for (int t = 0; t < num_threads; ++t) {
+            threads.emplace_back([&, t]() {
+                StackItem* item = &pool[static_cast<std::size_t>(t) * 16];
+                for (std::size_t i = 0; i < kOpsPerThread; ++i) {
+                    stack.push(item);
+                    StackItem* popped = stack.pop();
+                    if (popped != nullptr) {
+                        item = popped;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        const auto t1 = Clock::now();
+        return elapsed_ms(t0, t1);
+    };
+
+    auto measure_mutex = [&]() {
+        MutexStack stack;
+        const auto t0 = Clock::now();
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<std::size_t>(num_threads));
+        for (int t = 0; t < num_threads; ++t) {
+            threads.emplace_back([&, t]() {
+                StackItem* item = &pool[static_cast<std::size_t>(t) * 16];
+                for (std::size_t i = 0; i < kOpsPerThread; ++i) {
+                    stack.push(item);
+                    StackItem* popped = stack.pop();
+                    if (popped != nullptr) {
+                        item = popped;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        const auto t1 = Clock::now();
+        return elapsed_ms(t0, t1);
+    };
+
+    // Warmup
+    (void)measure_treiber();
+    (void)measure_mutex();
+
+    double t_ms = 0.0;
+    double m_ms = 0.0;
+    for (int r = 0; r < kRounds; ++r) {
+        t_ms += measure_treiber();
+        m_ms += measure_mutex();
+    }
+    t_ms /= kRounds;
+    m_ms /= kRounds;
+
+    StackBenchResult res{};
+    res.threads = num_threads;
+    res.total_ops = total_ops;
+    res.treiber_ops_per_sec = static_cast<double>(total_ops) / (t_ms / 1000.0);
+    res.mutex_ops_per_sec = static_cast<double>(total_ops) / (m_ms / 1000.0);
+    res.treiber_ns_per_op = (t_ms * 1e6) / static_cast<double>(total_ops);
+    res.mutex_ns_per_op = (m_ms * 1e6) / static_cast<double>(total_ops);
+    res.speedup = res.treiber_ops_per_sec / res.mutex_ops_per_sec;
+    return res;
+}
+
+struct HeapScaleResult {
+    std::size_t live_objects = 0;
+    double stw_p50_us = 0.0;
+    double stw_p95_us = 0.0;
+    double stw_max_us = 0.0;
+    double total_p50_us = 0.0;
+    double total_p95_us = 0.0;
+    double trace_objs_per_sec = 0.0;
+};
+
+[[gnu::noinline]] HeapScaleResult measure_heap_size(gruagach::Collector& gc, std::size_t live_n) {
+    LinkNode* volatile head = nullptr;
+    for (std::size_t i = 0; i < live_n; ++i) {
+        auto* node = GC_NEW(LinkNode);
+        node->next = head;
+        head = node;
+    }
+
+    // Warmup cycle
+    (void)gc.collect();
+
+    std::vector<double> stw_us;
+    std::vector<double> total_us;
+    for (int i = 0; i < 5; ++i) {
+        const auto st = gc.collect();
+        stw_us.push_back(static_cast<double>(st.stw_pause_us));
+        total_us.push_back(static_cast<double>(st.total_time_us));
+    }
+    do_not_optimize(head);
+
+    HeapScaleResult r{};
+    r.live_objects = live_n;
+    r.stw_p50_us = percentile(stw_us, 0.50);
+    r.stw_p95_us = percentile(stw_us, 0.95);
+    r.stw_max_us = *std::max_element(stw_us.begin(), stw_us.end());
+    r.total_p50_us = percentile(total_us, 0.50);
+    r.total_p95_us = percentile(total_us, 0.95);
+    r.trace_objs_per_sec = static_cast<double>(live_n) / (r.total_p50_us / 1e6);
+    return r;
+}
+
+std::vector<HeapScaleResult> bench_heap_scaling(gruagach::Collector& gc) {
+    const std::size_t sizes[] = {1000, 10000, 50000, 100000};
+    std::vector<HeapScaleResult> results;
+    for (std::size_t sz : sizes) {
+        results.push_back(measure_heap_size(gc, sz));
+        scrub_stack();
+        gc.collect();
+    }
+    return results;
+}
+
+struct SyncVsAsyncResult {
+    std::size_t live_objects = 50000;
+    int cycles = 10;
+    double sync_wall_ms = 0.0;
+    double async_wall_ms = 0.0;
+    double sync_mutator_iters_per_sec = 0.0;
+    double async_mutator_iters_per_sec = 0.0;
+    double sync_pause_p50_us = 0.0;
+    double async_stw_p50_us = 0.0;
+};
+
+[[gnu::noinline]] SyncVsAsyncResult bench_sync_vs_async(gruagach::Collector& gc) {
+    constexpr std::size_t kLive = 50000;
+    constexpr int kCycles = 10;
+
+    LinkNode* volatile head = nullptr;
+    for (std::size_t i = 0; i < kLive; ++i) {
+        auto* n = GC_NEW(LinkNode);
+        n->next = head;
+        head = n;
+    }
+
+    auto mutator_work = []() {
+        volatile std::uint64_t acc = 0;
+        for (int i = 0; i < 200000; ++i) {
+            acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+        }
+        do_not_optimize(acc);
+    };
+
+    // Sync mode: mutator stops for the full collect() call.
+    std::vector<double> sync_pauses;
+    const auto s0 = Clock::now();
+    for (int c = 0; c < kCycles; ++c) {
+        const auto p0 = Clock::now();
+        (void)gc.collect();
+        const auto p1 = Clock::now();
+        sync_pauses.push_back(elapsed_us(p0, p1));
+        mutator_work();
+    }
+    const auto s1 = Clock::now();
+
+    // Async mode: mutator executes CPU work concurrently while the forked child traces.
+    std::vector<double> async_stws;
+    const auto a0 = Clock::now();
+    for (int c = 0; c < kCycles; ++c) {
+        if (gc.collect_async()) {
+            const auto st = gc.last_stats();
+            (void)st;
+            mutator_work();
+            gc.wait_for_collection();
+            async_stws.push_back(static_cast<double>(gc.last_stats().stw_pause_us));
+            gc.process_deletes();
+        }
+    }
+    const auto a1 = Clock::now();
+    do_not_optimize(head);
+
+    SyncVsAsyncResult r{};
+    r.live_objects = kLive;
+    r.cycles = kCycles;
+    r.sync_wall_ms = elapsed_ms(s0, s1);
+    r.async_wall_ms = elapsed_ms(a0, a1);
+    r.sync_mutator_iters_per_sec = static_cast<double>(kCycles) / (r.sync_wall_ms / 1000.0);
+    r.async_mutator_iters_per_sec = static_cast<double>(kCycles) / (r.async_wall_ms / 1000.0);
+    r.sync_pause_p50_us = percentile(sync_pauses, 0.50);
+    r.async_stw_p50_us = percentile(async_stws, 0.50);
+    return r;
+}
+
+struct MtScaleResult {
+    int threads = 0;
+    double alloc_ops_per_sec = 0.0;
+    double stw_p50_us = 0.0;
+    double stw_max_us = 0.0;
+    std::size_t collected_objects = 0;
+};
+
+MtScaleResult bench_multithreaded(gruagach::Collector& gc, int num_threads) {
+    constexpr int kChainLen = 16;
+    constexpr int kCycles = 15;
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> alloc_ops{0};
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(num_threads));
+
+    const auto t0 = Clock::now();
+    for (int w = 0; w < num_threads; ++w) {
+        workers.emplace_back([&]() {
+            LinkNode* head = nullptr;
+            for (int i = 0; i < kChainLen; ++i) {
+                auto* n = GC_NEW(LinkNode);
+                n->next = head;
+                head = n;
+            }
+            while (!stop.load(std::memory_order_acquire)) {
+                for (int i = 0; i < 16; ++i) {
+                    auto* trash = GC_NEW(SmallObj, static_cast<std::uint64_t>(i));
+                    do_not_optimize(trash);
+                }
+                alloc_ops.fetch_add(16, std::memory_order_relaxed);
+                for (LinkNode* c = head; c != nullptr; c = c->next) {
+                    do_not_optimize(c->canary);
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            do_not_optimize(head);
+        });
+    }
+
+    std::vector<double> stw_us;
+    std::size_t collected = 0;
+    for (int c = 0; c < kCycles; ++c) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        const auto st = gc.collect();
+        stw_us.push_back(static_cast<double>(st.stw_pause_us));
+        collected += st.collected_objects;
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& th : workers) th.join();
+    const auto t1 = Clock::now();
+
+    scrub_stack();
+    collected += gc.collect().collected_objects;
+
+    MtScaleResult r{};
+    r.threads = num_threads;
+    r.alloc_ops_per_sec = static_cast<double>(alloc_ops.load()) / (elapsed_ms(t0, t1) / 1000.0);
+    r.stw_p50_us = percentile(stw_us, 0.50);
+    r.stw_max_us = *std::max_element(stw_us.begin(), stw_us.end());
+    r.collected_objects = collected;
+    return r;
+}
+
+struct CyclicResult {
+    std::size_t nodes = 10000;
+    double avg_ms = 0.0;
+    double objs_per_sec = 0.0;
+    std::size_t bytes_reclaimed = 0;
+};
+
+[[gnu::noinline]] void alloc_cyclic_graph(std::size_t count) {
+    std::vector<CycleNode*> nodes;
+    nodes.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        nodes.push_back(GC_NEW(CycleNode, static_cast<int>(i)));
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        nodes[i]->edges.push_back(nodes[(i + 1) % count]);
+        nodes[i]->edges.push_back(nodes[(i + 7) % count]);
+        nodes[i]->edges.push_back(nodes[(i + count / 2) % count]);
+    }
+}
+
+CyclicResult bench_cyclic_reclamation(gruagach::Collector& gc) {
+    constexpr std::size_t kNodes = 10000;
+    constexpr int kRounds = 5;
+
+    // Warmup
+    alloc_cyclic_graph(kNodes);
+    scrub_stack();
+    (void)gc.collect();
+
+    double total_ms = 0.0;
+    std::size_t bytes = 0;
+    for (int r = 0; r < kRounds; ++r) {
+        alloc_cyclic_graph(kNodes);
+        scrub_stack();
+        const auto t0 = Clock::now();
+        const auto st = gc.collect();
+        const auto t1 = Clock::now();
+        total_ms += elapsed_ms(t0, t1);
+        bytes = st.bytes_reclaimed;
+    }
+
+    CyclicResult res{};
+    res.nodes = kNodes;
+    res.avg_ms = total_ms / kRounds;
+    res.objs_per_sec = static_cast<double>(kNodes) / (res.avg_ms / 1000.0);
+    res.bytes_reclaimed = bytes;
+    return res;
+}
+
+struct StackRealisticResult {
+    int threads = 0;
+    double treiber_ops_per_sec = 0.0;
+    double mutex_ops_per_sec = 0.0;
+    double treiber_p99_ns = 0.0;
+    double mutex_p99_ns = 0.0;
+    double treiber_fairness = 1.0;
+    double mutex_fairness = 1.0;
+    double speedup = 0.0;
+};
+
+StackRealisticResult bench_stack_realistic(int num_threads) {
+    constexpr std::size_t kOpsPerThread = 50000;
+    const std::size_t total_ops = static_cast<std::size_t>(num_threads) * kOpsPerThread * 2;
+    std::vector<StackItem> pool(static_cast<std::size_t>(num_threads) * 16);
+
+    auto do_work = [](std::uint64_t& state) noexcept {
+        for (int w = 0; w < 64; ++w) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        }
+        do_not_optimize(state);
+    };
+
+    auto run_impl = [&](auto& stack, double& ops_sec, double& p99_ns, double& fairness) {
+        std::vector<double> thread_ms(static_cast<std::size_t>(num_threads), 0.0);
+        std::vector<std::vector<double>> samples(static_cast<std::size_t>(num_threads));
+        for (auto& s : samples) s.reserve(kOpsPerThread / 64 + 4);
+
+        const auto t0 = Clock::now();
+        std::vector<std::thread> ths;
+        ths.reserve(static_cast<std::size_t>(num_threads));
+        for (int t = 0; t < num_threads; ++t) {
+            ths.emplace_back([&, t]() {
+                StackItem* item = &pool[static_cast<std::size_t>(t) * 16];
+                std::uint64_t rng = static_cast<std::uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL;
+                const auto wt0 = Clock::now();
+                for (std::size_t i = 0; i < kOpsPerThread; ++i) {
+                    if ((i & 63) == 0) {
+                        const auto o0 = Clock::now();
+                        stack.push(item);
+                        StackItem* popped = stack.pop();
+                        const auto o1 = Clock::now();
+                        if (popped != nullptr) item = popped;
+                        samples[static_cast<std::size_t>(t)].push_back(elapsed_us(o0, o1) * 500.0);
+                    } else {
+                        stack.push(item);
+                        StackItem* popped = stack.pop();
+                        if (popped != nullptr) item = popped;
+                    }
+                    do_work(rng);
+                }
+                const auto wt1 = Clock::now();
+                thread_ms[static_cast<std::size_t>(t)] = elapsed_ms(wt0, wt1);
+            });
+        }
+        for (auto& th : ths) th.join();
+        const auto t1 = Clock::now();
+
+        const double wall_ms = elapsed_ms(t0, t1);
+        ops_sec = static_cast<double>(total_ops) / (wall_ms / 1000.0);
+
+        std::vector<double> all_samples;
+        for (const auto& s : samples) {
+            all_samples.insert(all_samples.end(), s.begin(), s.end());
+        }
+        p99_ns = percentile(all_samples, 0.99);
+
+        const double min_ms = *std::min_element(thread_ms.begin(), thread_ms.end());
+        const double max_ms = *std::max_element(thread_ms.begin(), thread_ms.end());
+        fairness = min_ms > 0.0 ? max_ms / min_ms : 1.0;
+    };
+
+    StackRealisticResult res{};
+    res.threads = num_threads;
+    {
+        gruagach::TreiberStack<StackItem, &StackItem::next> ts;
+        run_impl(ts, res.treiber_ops_per_sec, res.treiber_p99_ns, res.treiber_fairness);
+    }
+    {
+        MutexStack ms;
+        run_impl(ms, res.mutex_ops_per_sec, res.mutex_p99_ns, res.mutex_fairness);
+    }
+    res.speedup = res.mutex_ops_per_sec > 0.0 ? res.treiber_ops_per_sec / res.mutex_ops_per_sec : 0.0;
+    return res;
+}
+
+struct TlabBurstResult {
+    int threads = 0;
+    std::size_t total_objects = 0;
+    double gc_ops_per_sec = 0.0;
+    double gc_ns_per_op = 0.0;
+    double raw_ops_per_sec = 0.0;
+    double raw_ns_per_op = 0.0;
+    double shared_ops_per_sec = 0.0;
+    double shared_ns_per_op = 0.0;
+    double gc_scaling_vs_1t = 1.0;
+};
+
+TlabBurstResult bench_tlab_mt_burst(gruagach::Collector& gc, int num_threads, double base_1t_ops) {
+    constexpr std::size_t kPerThread = 25000;
+    const std::size_t total = static_cast<std::size_t>(num_threads) * kPerThread;
+
+    auto run_gc = [&]() {
+        const auto t0 = Clock::now();
+        std::vector<std::thread> ths;
+        ths.reserve(static_cast<std::size_t>(num_threads));
+        for (int t = 0; t < num_threads; ++t) {
+            ths.emplace_back([&]() {
+                for (std::size_t i = 0; i < kPerThread; ++i) {
+                    auto* p = GC_NEW(SmallObj, i);
+                    do_not_optimize(p);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        scrub_stack();
+        gc.collect();
+        return elapsed_ms(t0, Clock::now());
+    };
+
+    auto run_raw = [&]() {
+        const auto t0 = Clock::now();
+        std::vector<std::thread> ths;
+        ths.reserve(static_cast<std::size_t>(num_threads));
+        for (int t = 0; t < num_threads; ++t) {
+            ths.emplace_back([&]() {
+                std::vector<SmallObj*> v;
+                v.reserve(kPerThread);
+                for (std::size_t i = 0; i < kPerThread; ++i) {
+                    v.push_back(new SmallObj(i));
+                }
+                for (auto* p : v) {
+                    do_not_optimize(p);
+                    delete p;
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        return elapsed_ms(t0, Clock::now());
+    };
+
+    auto run_shared = [&]() {
+        const auto t0 = Clock::now();
+        std::vector<std::thread> ths;
+        ths.reserve(static_cast<std::size_t>(num_threads));
+        for (int t = 0; t < num_threads; ++t) {
+            ths.emplace_back([&]() {
+                std::vector<std::shared_ptr<SmallObj>> v;
+                v.reserve(kPerThread);
+                for (std::size_t i = 0; i < kPerThread; ++i) {
+                    v.push_back(std::make_shared<SmallObj>(i));
+                }
+                do_not_optimize(v.data());
+            });
+        }
+        for (auto& th : ths) th.join();
+        return elapsed_ms(t0, Clock::now());
+    };
+
+    // Warmup
+    (void)run_gc();
+    (void)run_raw();
+    (void)run_shared();
+
+    constexpr int kRounds = 3;
+    double gc_ms = 0.0, raw_ms = 0.0, sh_ms = 0.0;
+    for (int r = 0; r < kRounds; ++r) {
+        gc_ms += run_gc();
+        raw_ms += run_raw();
+        sh_ms += run_shared();
+    }
+    gc_ms /= kRounds;
+    raw_ms /= kRounds;
+    sh_ms /= kRounds;
+
+    TlabBurstResult res{};
+    res.threads = num_threads;
+    res.total_objects = total;
+    res.gc_ops_per_sec = static_cast<double>(total) / (gc_ms / 1000.0);
+    res.gc_ns_per_op = (gc_ms * 1e6) / static_cast<double>(total);
+    res.raw_ops_per_sec = static_cast<double>(total) / (raw_ms / 1000.0);
+    res.raw_ns_per_op = (raw_ms * 1e6) / static_cast<double>(total);
+    res.shared_ops_per_sec = static_cast<double>(total) / (sh_ms / 1000.0);
+    res.shared_ns_per_op = (sh_ms * 1e6) / static_cast<double>(total);
+    res.gc_scaling_vs_1t = base_1t_ops > 0.0 ? res.gc_ops_per_sec / base_1t_ops : 1.0;
+    return res;
+}
+
+template <std::size_t PayloadBytes>
+struct SizedMixNode {
+    std::byte payload[PayloadBytes]{};
+    GC_PTR(SizedMixNode<32>) next_small;
+    GC_MANAGED std::vector<void*> refs;
+    std::optional<GC_PTR(SizedMixNode<32>)> opt_ref;
+};
+
+struct MixedWorkloadResult {
+    std::size_t total_objects = 0;
+    double avg_ms = 0.0;
+    double ops_per_sec = 0.0;
+    double stw_p50_us = 0.0;
+    std::size_t bytes_reclaimed = 0;
+};
+
+[[gnu::noinline]] void alloc_mixed_batch() {
+    constexpr std::size_t kGroups = 2000;
+    std::vector<SizedMixNode<32>*> anchors;
+    anchors.reserve(kGroups);
+    for (std::size_t i = 0; i < kGroups; ++i) {
+        auto* n32 = GC_NEW(SizedMixNode<32>);
+        auto* n128 = GC_NEW(SizedMixNode<128>);
+        auto* n512 = GC_NEW(SizedMixNode<512>);
+        auto* n2k = GC_NEW(SizedMixNode<2048>);
+        auto* n8k = GC_NEW(SizedMixNode<8192>);
+        n128->next_small = n32;
+        n512->refs.push_back(n128);
+        n2k->opt_ref = GC_PTR(SizedMixNode<32>)(n32);
+        n8k->refs.push_back(n2k);
+        n8k->refs.push_back(n512);
+        anchors.push_back(n32);
+    }
+    for (std::size_t i = 0; i < 32; ++i) {
+        auto* big = GC_NEW(LargeObj, static_cast<std::byte>(i));
+        do_not_optimize(big);
+    }
+    do_not_optimize(anchors.data());
+}
+
+MixedWorkloadResult bench_mixed_size_workload(gruagach::Collector& gc) {
+    constexpr std::size_t kObjects = 2000 * 5 + 32;
+    constexpr int kRounds = 5;
+
+    // Warmup
+    alloc_mixed_batch();
+    scrub_stack();
+    (void)gc.collect();
+
+    double total_ms = 0.0;
+    std::vector<double> stws;
+    std::size_t bytes = 0;
+    for (int r = 0; r < kRounds; ++r) {
+        const auto t0 = Clock::now();
+        alloc_mixed_batch();
+        scrub_stack();
+        const auto st = gc.collect();
+        const auto t1 = Clock::now();
+        total_ms += elapsed_ms(t0, t1);
+        stws.push_back(static_cast<double>(st.stw_pause_us));
+        bytes = st.bytes_reclaimed;
+    }
+
+    MixedWorkloadResult res{};
+    res.total_objects = kObjects;
+    res.avg_ms = total_ms / kRounds;
+    res.ops_per_sec = static_cast<double>(kObjects) / (res.avg_ms / 1000.0);
+    res.stw_p50_us = percentile(stws, 0.50);
+    res.bytes_reclaimed = bytes;
+    return res;
+}
+
+void write_json(const std::string& path,
+                const std::vector<AllocResult>& small_alloc,
+                const std::vector<AllocResult>& large_alloc,
+                const StackBenchResult& stack1,
+                const StackBenchResult& stack4,
+                const std::vector<HeapScaleResult>& heap_scale,
+                const SyncVsAsyncResult& sync_async,
+                const std::vector<MtScaleResult>& mt_scale,
+                const CyclicResult& cyclic,
+                const std::vector<StackRealisticResult>& stack_realistic,
+                const std::vector<TlabBurstResult>& tlab_burst,
+                const MixedWorkloadResult& mixed) {
+    std::ofstream out(path);
+    if (!out) {
+        std::fprintf(stderr, "ERROR: Failed to open JSON output path: %s\n", path.c_str());
+        std::exit(1);
+    }
+
+    out << "{\n";
+    out << "  \"meta\": {\n";
+    out << "    \"os\": \"" << detect_os() << "\",\n";
+    out << "    \"arch\": \"" << detect_arch() << "\",\n";
+    out << "    \"compiler\": \"" << detect_compiler() << "\",\n";
+    out << "    \"build_mode\": \"" << detect_build_mode() << "\",\n";
+    out << "    \"hw_threads\": " << std::thread::hardware_concurrency() << "\n";
+    out << "  },\n";
+
+    out << "  \"alloc_small\": [\n";
+    for (std::size_t i = 0; i < small_alloc.size(); ++i) {
+        const auto& r = small_alloc[i];
+        out << "    {\"label\": \"" << r.label << "\", \"objects\": " << r.objects
+            << ", \"avg_ms\": " << r.avg_ms << ", \"ops_per_sec\": " << r.ops_per_sec
+            << ", \"ns_per_op\": " << r.ns_per_op << "}"
+            << (i + 1 < small_alloc.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"alloc_large\": [\n";
+    for (std::size_t i = 0; i < large_alloc.size(); ++i) {
+        const auto& r = large_alloc[i];
+        out << "    {\"label\": \"" << r.label << "\", \"objects\": " << r.objects
+            << ", \"avg_ms\": " << r.avg_ms << ", \"ops_per_sec\": " << r.ops_per_sec
+            << ", \"ns_per_op\": " << r.ns_per_op << "}"
+            << (i + 1 < large_alloc.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    auto emit_stack = [&](const StackBenchResult& s, bool comma) {
+        out << "    {\"threads\": " << s.threads
+            << ", \"total_ops\": " << s.total_ops
+            << ", \"treiber_ops_per_sec\": " << s.treiber_ops_per_sec
+            << ", \"mutex_ops_per_sec\": " << s.mutex_ops_per_sec
+            << ", \"treiber_ns_per_op\": " << s.treiber_ns_per_op
+            << ", \"mutex_ns_per_op\": " << s.mutex_ns_per_op
+            << ", \"speedup\": " << s.speedup << "}"
+            << (comma ? "," : "") << "\n";
+    };
+    out << "  \"stack_contention\": [\n";
+    emit_stack(stack1, true);
+    emit_stack(stack4, false);
+    out << "  ],\n";
+
+    out << "  \"heap_scaling\": [\n";
+    for (std::size_t i = 0; i < heap_scale.size(); ++i) {
+        const auto& r = heap_scale[i];
+        out << "    {\"live_objects\": " << r.live_objects
+            << ", \"stw_p50_us\": " << r.stw_p50_us
+            << ", \"stw_p95_us\": " << r.stw_p95_us
+            << ", \"stw_max_us\": " << r.stw_max_us
+            << ", \"total_p50_us\": " << r.total_p50_us
+            << ", \"total_p95_us\": " << r.total_p95_us
+            << ", \"trace_objs_per_sec\": " << r.trace_objs_per_sec << "}"
+            << (i + 1 < heap_scale.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"sync_vs_async\": {\n";
+    out << "    \"live_objects\": " << sync_async.live_objects << ",\n";
+    out << "    \"cycles\": " << sync_async.cycles << ",\n";
+    out << "    \"sync_wall_ms\": " << sync_async.sync_wall_ms << ",\n";
+    out << "    \"async_wall_ms\": " << sync_async.async_wall_ms << ",\n";
+    out << "    \"sync_mutator_iters_per_sec\": " << sync_async.sync_mutator_iters_per_sec << ",\n";
+    out << "    \"async_mutator_iters_per_sec\": " << sync_async.async_mutator_iters_per_sec << ",\n";
+    out << "    \"sync_pause_p50_us\": " << sync_async.sync_pause_p50_us << ",\n";
+    out << "    \"async_stw_p50_us\": " << sync_async.async_stw_p50_us << "\n";
+    out << "  },\n";
+
+    out << "  \"mt_scaling\": [\n";
+    for (std::size_t i = 0; i < mt_scale.size(); ++i) {
+        const auto& r = mt_scale[i];
+        out << "    {\"threads\": " << r.threads
+            << ", \"alloc_ops_per_sec\": " << r.alloc_ops_per_sec
+            << ", \"stw_p50_us\": " << r.stw_p50_us
+            << ", \"stw_max_us\": " << r.stw_max_us
+            << ", \"collected_objects\": " << r.collected_objects << "}"
+            << (i + 1 < mt_scale.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"cyclic_reclamation\": {\n";
+    out << "    \"nodes\": " << cyclic.nodes << ",\n";
+    out << "    \"avg_ms\": " << cyclic.avg_ms << ",\n";
+    out << "    \"objs_per_sec\": " << cyclic.objs_per_sec << ",\n";
+    out << "    \"bytes_reclaimed\": " << cyclic.bytes_reclaimed << "\n";
+    out << "  },\n";
+
+    out << "  \"stack_realistic\": [\n";
+    for (std::size_t i = 0; i < stack_realistic.size(); ++i) {
+        const auto& r = stack_realistic[i];
+        out << "    {\"threads\": " << r.threads
+            << ", \"treiber_ops_per_sec\": " << r.treiber_ops_per_sec
+            << ", \"mutex_ops_per_sec\": " << r.mutex_ops_per_sec
+            << ", \"treiber_p99_ns\": " << r.treiber_p99_ns
+            << ", \"mutex_p99_ns\": " << r.mutex_p99_ns
+            << ", \"treiber_fairness\": " << r.treiber_fairness
+            << ", \"mutex_fairness\": " << r.mutex_fairness
+            << ", \"speedup\": " << r.speedup << "}"
+            << (i + 1 < stack_realistic.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"tlab_mt_alloc_burst\": [\n";
+    for (std::size_t i = 0; i < tlab_burst.size(); ++i) {
+        const auto& r = tlab_burst[i];
+        out << "    {\"threads\": " << r.threads
+            << ", \"total_objects\": " << r.total_objects
+            << ", \"gc_ops_per_sec\": " << r.gc_ops_per_sec
+            << ", \"gc_ns_per_op\": " << r.gc_ns_per_op
+            << ", \"raw_ops_per_sec\": " << r.raw_ops_per_sec
+            << ", \"raw_ns_per_op\": " << r.raw_ns_per_op
+            << ", \"shared_ops_per_sec\": " << r.shared_ops_per_sec
+            << ", \"shared_ns_per_op\": " << r.shared_ns_per_op
+            << ", \"gc_scaling_vs_1t\": " << r.gc_scaling_vs_1t << "}"
+            << (i + 1 < tlab_burst.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"mixed_size_workload\": {\n";
+    out << "    \"total_objects\": " << mixed.total_objects << ",\n";
+    out << "    \"avg_ms\": " << mixed.avg_ms << ",\n";
+    out << "    \"ops_per_sec\": " << mixed.ops_per_sec << ",\n";
+    out << "    \"stw_p50_us\": " << mixed.stw_p50_us << ",\n";
+    out << "    \"bytes_reclaimed\": " << mixed.bytes_reclaimed << "\n";
+    out << "  }\n";
+    out << "}\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string json_path;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) {
+            json_path = argv[++i];
+        }
+    }
+
+    std::printf("=== Gruagach Benchmark Suite (%s %s, %s, %s, %u threads) ===\n",
+                detect_os().c_str(), detect_arch().c_str(),
+                detect_compiler().c_str(), detect_build_mode().c_str(),
+                std::thread::hardware_concurrency());
+
+    auto& gc = gruagach::Collector::instance();
+
+    const auto small_alloc = bench_alloc_small(gc);
+    std::printf("\n[1] Small Allocation (50,000 x 64B):\n");
+    for (const auto& r : small_alloc) {
+        std::printf("  %-22s %8.2f ms | %12.0f ops/s | %8.1f ns/op\n",
+                    r.label.c_str(), r.avg_ms, r.ops_per_sec, r.ns_per_op);
+    }
+
+    const auto large_alloc = bench_alloc_large(gc);
+    std::printf("\n[2] Large Allocation (256 x 32KB):\n");
+    for (const auto& r : large_alloc) {
+        std::printf("  %-22s %8.2f ms | %12.0f ops/s | %8.1f ns/op\n",
+                    r.label.c_str(), r.avg_ms, r.ops_per_sec, r.ns_per_op);
+    }
+
+    const auto stack1 = bench_stack_contention(1);
+    const auto stack4 = bench_stack_contention(4);
+    std::printf("\n[3] TreiberStack vs MutexStack:\n");
+    for (const auto* s : {&stack1, &stack4}) {
+        std::printf("  %dT: Treiber %10.0f ops/s (%5.1f ns) | Mutex %10.0f ops/s (%5.1f ns) | speedup %.2fx\n",
+                    s->threads, s->treiber_ops_per_sec, s->treiber_ns_per_op,
+                    s->mutex_ops_per_sec, s->mutex_ns_per_op, s->speedup);
+    }
+
+    const auto heap_scale = bench_heap_scaling(gc);
+    std::printf("\n[4] Forked GC Heap Scaling (linked list):\n");
+    for (const auto& r : heap_scale) {
+        std::printf("  %6zu live | STW p50=%6.1f us p95=%6.1f us max=%6.1f us | Total p50=%8.1f us | %10.0f obj/s\n",
+                    r.live_objects, r.stw_p50_us, r.stw_p95_us, r.stw_max_us,
+                    r.total_p50_us, r.trace_objs_per_sec);
+    }
+
+    const auto sync_async = bench_sync_vs_async(gc);
+    std::printf("\n[5] Sync vs Async Collect (50,000 live, 10 cycles + mutator work):\n");
+    std::printf("  Sync : wall=%7.2f ms | mutator=%5.2f it/s | blocking pause p50=%7.1f us\n",
+                sync_async.sync_wall_ms, sync_async.sync_mutator_iters_per_sec, sync_async.sync_pause_p50_us);
+    std::printf("  Async: wall=%7.2f ms | mutator=%5.2f it/s | STW pause p50     =%7.1f us\n",
+                sync_async.async_wall_ms, sync_async.async_mutator_iters_per_sec, sync_async.async_stw_p50_us);
+
+    std::vector<MtScaleResult> mt_scale;
+    std::printf("\n[6] Multithreaded GC Scaling:\n");
+    for (int nt : {1, 2, 4, 8}) {
+        auto r = bench_multithreaded(gc, nt);
+        std::printf("  %dT: alloc=%10.0f ops/s | STW p50=%6.1f us max=%6.1f us | collected=%zu\n",
+                    r.threads, r.alloc_ops_per_sec, r.stw_p50_us, r.stw_max_us, r.collected_objects);
+        mt_scale.push_back(r);
+    }
+
+    const auto cyclic = bench_cyclic_reclamation(gc);
+    std::printf("\n[7] Cyclic Graph Reclamation (10,000 nodes x 3 vector edges):\n");
+    std::printf("  avg=%6.2f ms | %10.0f obj/s | reclaimed=%zu bytes (shared_ptr leaks 100%%)\n",
+                cyclic.avg_ms, cyclic.objs_per_sec, cyclic.bytes_reclaimed);
+
+    std::vector<StackRealisticResult> stack_realistic;
+    std::printf("\n[8] TreiberStack vs MutexStack (realistic ~100ns work + fairness):\n");
+    for (int nt : {1, 4}) {
+        auto r = bench_stack_realistic(nt);
+        std::printf("  %dT: Treiber %10.0f ops/s p99=%6.1f ns fair=%.2f | Mutex %10.0f ops/s p99=%6.1f ns fair=%.2f | %.2fx\n",
+                    r.threads, r.treiber_ops_per_sec, r.treiber_p99_ns, r.treiber_fairness,
+                    r.mutex_ops_per_sec, r.mutex_p99_ns, r.mutex_fairness, r.speedup);
+        stack_realistic.push_back(r);
+    }
+
+    std::vector<TlabBurstResult> tlab_burst;
+    std::printf("\n[9] TLAB Multithreaded Alloc Burst (25,000 x 64B per thread):\n");
+    double base_1t_ops = 0.0;
+    for (int nt : {1, 2, 4, 8}) {
+        auto r = bench_tlab_mt_burst(gc, nt, base_1t_ops);
+        if (nt == 1) {
+            base_1t_ops = r.gc_ops_per_sec;
+            r.gc_scaling_vs_1t = 1.0;
+        }
+        std::printf("  %dT: GC %10.0f ops/s (%5.1f ns, %.2fx) | raw %10.0f ops/s | shared %10.0f ops/s\n",
+                    r.threads, r.gc_ops_per_sec, r.gc_ns_per_op, r.gc_scaling_vs_1t,
+                    r.raw_ops_per_sec, r.shared_ops_per_sec);
+        tlab_burst.push_back(r);
+    }
+
+    const auto mixed = bench_mixed_size_workload(gc);
+    std::printf("\n[10] Mixed-Size GC Workload (10,032 objs: 32B..8KB + 32x32KB):\n");
+    std::printf("  avg=%6.2f ms | %10.0f obj/s | STW p50=%6.1f us | reclaimed=%zu bytes\n",
+                mixed.avg_ms, mixed.ops_per_sec, mixed.stw_p50_us, mixed.bytes_reclaimed);
+
+    if (!json_path.empty()) {
+        write_json(json_path, small_alloc, large_alloc, stack1, stack4,
+                   heap_scale, sync_async, mt_scale, cyclic,
+                   stack_realistic, tlab_burst, mixed);
+        std::printf("\nWrote benchmark JSON to %s\n", json_path.c_str());
+    }
+    return 0;
+}

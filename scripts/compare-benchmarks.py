@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Generate a comparative Markdown report from macOS and Linux benchmark/coverage JSONs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+
+def load_json(path: str) -> dict | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.exists():
+        return None
+    return json.loads(p.read_text())
+
+
+def fmt_ratio(a: float, b: float) -> str:
+    if b <= 0:
+        return "-"
+    return f"{a / b:.2f}x"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compare Gruagach macOS vs Linux stats")
+    parser.add_argument("--macos", required=True, help="macOS benchmark JSON")
+    parser.add_argument("--linux", required=True, help="Linux benchmark JSON")
+    parser.add_argument("--cov-macos", default="", help="Optional macOS coverage JSON")
+    parser.add_argument("--cov-linux", default="", help="Optional Linux coverage JSON")
+    parser.add_argument("--out", required=True, help="Output Markdown report path")
+    args = parser.parse_args()
+
+    mac = load_json(args.macos)
+    lin = load_json(args.linux)
+    if not mac or not lin:
+        raise SystemExit("Both --macos and --linux benchmark JSON files are required.")
+
+    cov_mac = load_json(args.cov_macos)
+    cov_lin = load_json(args.cov_linux)
+
+    lines: list[str] = []
+    lines.append("# Gruagach Performance & Coverage Comparison (macOS vs Linux)")
+    lines.append("")
+    lines.append("## Environments")
+    lines.append("")
+    lines.append("| Platform | Arch | Compiler | Build Mode | HW Threads |")
+    lines.append("|----------|------|----------|------------|------------|")
+    for m in (mac["meta"], lin["meta"]):
+        lines.append(
+            f"| {m['os']} | `{m['arch']}` | {m['compiler']} | {m['build_mode']} | {m['hw_threads']} |"
+        )
+    lines.append("")
+
+    # 1. Small allocations
+    lines.append("## 1. Small Allocation Comparison (50,000 × 64B objects)")
+    lines.append("")
+    lines.append("| Allocator | macOS (ns/op) | macOS (ops/s) | Linux (ns/op) | Linux (ops/s) | Linux/macOS Throughput |")
+    lines.append("|-----------|--------------:|--------------:|--------------:|--------------:|-----------------------:|")
+    lin_small = {r["label"]: r for r in lin["alloc_small"]}
+    for rm in mac["alloc_small"]:
+        rl = lin_small[rm["label"]]
+        lines.append(
+            f"| `{rm['label']}` | {rm['ns_per_op']:,.1f} | {rm['ops_per_sec']:,.0f} | "
+            f"{rl['ns_per_op']:,.1f} | {rl['ops_per_sec']:,.0f} | {fmt_ratio(rl['ops_per_sec'], rm['ops_per_sec'])} |"
+        )
+    lines.append("")
+
+    # 2. Large allocations
+    lines.append("## 2. Large Allocation Comparison (256 × 32 KB objects)")
+    lines.append("")
+    lines.append("| Allocator | macOS (ms) | macOS (ops/s) | Linux (ms) | Linux (ops/s) | Linux/macOS Throughput |")
+    lines.append("|-----------|-----------:|--------------:|-----------:|--------------:|-----------------------:|")
+    lin_large = {r["label"]: r for r in lin["alloc_large"]}
+    for rm in mac["alloc_large"]:
+        rl = lin_large[rm["label"]]
+        lines.append(
+            f"| `{rm['label']}` | {rm['avg_ms']:.2f} | {rm['ops_per_sec']:,.0f} | "
+            f"{rl['avg_ms']:.2f} | {rl['ops_per_sec']:,.0f} | {fmt_ratio(rl['ops_per_sec'], rm['ops_per_sec'])} |"
+        )
+    lines.append("")
+
+    # 3. TreiberStack vs MutexStack
+    lines.append("## 3. Lock-Free `TreiberStack` vs `std::mutex` Stack")
+    lines.append("")
+    lines.append("| Threads | macOS Treiber (ops/s) | macOS Mutex (ops/s) | macOS Speedup | Linux Treiber (ops/s) | Linux Mutex (ops/s) | Linux Speedup |")
+    lines.append("|--------:|----------------------:|--------------------:|--------------:|----------------------:|--------------------:|--------------:|")
+    for sm, sl in zip(mac["stack_contention"], lin["stack_contention"]):
+        lines.append(
+            f"| {sm['threads']} | {sm['treiber_ops_per_sec']:,.0f} | {sm['mutex_ops_per_sec']:,.0f} | {sm['speedup']:.2f}× | "
+            f"{sl['treiber_ops_per_sec']:,.0f} | {sl['mutex_ops_per_sec']:,.0f} | {sl['speedup']:.2f}× |"
+        )
+    lines.append("")
+
+    # 4. Heap scaling
+    lines.append("## 4. Forked GC Heap Scaling (Live Linked List)")
+    lines.append("")
+    lines.append("| Live Objects | macOS STW p50 (µs) | macOS Total p50 (µs) | Linux STW p50 (µs) | Linux Total p50 (µs) | macOS/Linux STW Ratio |")
+    lines.append("|-------------:|-------------------:|---------------------:|-------------------:|---------------------:|----------------------:|")
+    for rm, rl in zip(mac["heap_scaling"], lin["heap_scaling"]):
+        lines.append(
+            f"| {rm['live_objects']:,} | {rm['stw_p50_us']:.1f} | {rm['total_p50_us']:.1f} | "
+            f"{rl['stw_p50_us']:.1f} | {rl['total_p50_us']:.1f} | {fmt_ratio(rm['stw_p50_us'], rl['stw_p50_us'])} |"
+        )
+    lines.append("")
+
+    # 5. Sync vs Async
+    sa_m = mac["sync_vs_async"]
+    sa_l = lin["sync_vs_async"]
+    lines.append("## 5. Synchronous vs Asynchronous Forked Collection (50,000 Live Objects, 10 Cycles)")
+    lines.append("")
+    lines.append("| Mode | macOS Wall (ms) | macOS Pause p50 (µs) | Linux Wall (ms) | Linux Pause p50 (µs) |")
+    lines.append("|------|----------------:|---------------------:|----------------:|---------------------:|")
+    lines.append(
+        f"| Sync (`collect`) | {sa_m['sync_wall_ms']:.2f} | {sa_m['sync_pause_p50_us']:.1f} | "
+        f"{sa_l['sync_wall_ms']:.2f} | {sa_l['sync_pause_p50_us']:.1f} |"
+    )
+    lines.append(
+        f"| Async (`collect_async`) | {sa_m['async_wall_ms']:.2f} | {sa_m['async_stw_p50_us']:.1f} | "
+        f"{sa_l['async_wall_ms']:.2f} | {sa_l['async_stw_p50_us']:.1f} |"
+    )
+    lines.append("")
+
+    # 6. Multithreaded GC scaling
+    lines.append("## 6. Multithreaded GC Scaling")
+    lines.append("")
+    lines.append("| Mutator Threads | macOS Alloc (ops/s) | macOS STW p50 (µs) | macOS STW max (µs) | Linux Alloc (ops/s) | Linux STW p50 (µs) | Linux STW max (µs) |")
+    lines.append("|----------------:|--------------------:|-------------------:|-------------------:|--------------------:|-------------------:|-------------------:|")
+    for rm, rl in zip(mac["mt_scaling"], lin["mt_scaling"]):
+        lines.append(
+            f"| {rm['threads']} | {rm['alloc_ops_per_sec']:,.0f} | {rm['stw_p50_us']:.1f} | {rm['stw_max_us']:.1f} | "
+            f"{rl['alloc_ops_per_sec']:,.0f} | {rl['stw_p50_us']:.1f} | {rl['stw_max_us']:.1f} |"
+        )
+    lines.append("")
+
+    # 7. Cyclic reclamation
+    cm = mac["cyclic_reclamation"]
+    cl = lin["cyclic_reclamation"]
+    lines.append("## 7. Cyclic Graph Reclamation (10,000 Nodes × 3 `std::vector` Edges)")
+    lines.append("")
+    lines.append("| Metric | macOS | Linux |")
+    lines.append("|--------|------:|------:|")
+    lines.append(f"| Average cycle time (ms) | {cm['avg_ms']:.2f} | {cl['avg_ms']:.2f} |")
+    lines.append(f"| Throughput (obj/s) | {cm['objs_per_sec']:,.0f} | {cl['objs_per_sec']:,.0f} |")
+    lines.append(f"| Bytes reclaimed | {cm['bytes_reclaimed']:,} | {cl['bytes_reclaimed']:,} |")
+    lines.append("| `std::shared_ptr` reclamation | 0% (leaks cycle) | 0% (leaks cycle) |")
+    lines.append("")
+
+    if "stack_realistic" in mac and "stack_realistic" in lin:
+        lines.append("## 8. `TreiberStack` vs `MutexStack` (Realistic Work ~100 ns + Fairness)")
+        lines.append("")
+        lines.append("| Threads | macOS Treiber (ops/s) | macOS p99 (ns) | macOS Fair | macOS Mutex (ops/s) | macOS Speedup | Linux Treiber (ops/s) | Linux p99 (ns) | Linux Fair | Linux Mutex (ops/s) | Linux Speedup |")
+        lines.append("|--------:|----------------------:|---------------:|-----------:|--------------------:|--------------:|----------------------:|---------------:|-----------:|--------------------:|--------------:|")
+        for sm, sl in zip(mac["stack_realistic"], lin["stack_realistic"]):
+            lines.append(
+                f"| {sm['threads']} | {sm['treiber_ops_per_sec']:,.0f} | {sm['treiber_p99_ns']:.1f} | {sm['treiber_fairness']:.2f} | "
+                f"{sm['mutex_ops_per_sec']:,.0f} | {sm['speedup']:.2f}× | "
+                f"{sl['treiber_ops_per_sec']:,.0f} | {sl['treiber_p99_ns']:.1f} | {sl['treiber_fairness']:.2f} | "
+                f"{sl['mutex_ops_per_sec']:,.0f} | {sl['speedup']:.2f}× |"
+            )
+        lines.append("")
+
+    if "tlab_mt_alloc_burst" in mac and "tlab_mt_alloc_burst" in lin:
+        lines.append("## 9. TLAB Multithreaded Allocation Burst (25,000 × 64B per Thread)")
+        lines.append("")
+        lines.append("| Threads | macOS GC (ops/s) | macOS Scale | macOS raw (ops/s) | macOS shared (ops/s) | Linux GC (ops/s) | Linux Scale | Linux raw (ops/s) | Linux shared (ops/s) |")
+        lines.append("|--------:|-----------------:|------------:|------------------:|---------------------:|-----------------:|------------:|------------------:|---------------------:|")
+        for rm, rl in zip(mac["tlab_mt_alloc_burst"], lin["tlab_mt_alloc_burst"]):
+            lines.append(
+                f"| {rm['threads']} | {rm['gc_ops_per_sec']:,.0f} | {rm['gc_scaling_vs_1t']:.2f}× | {rm['raw_ops_per_sec']:,.0f} | {rm['shared_ops_per_sec']:,.0f} | "
+                f"{rl['gc_ops_per_sec']:,.0f} | {rl['gc_scaling_vs_1t']:.2f}× | {rl['raw_ops_per_sec']:,.0f} | {rl['shared_ops_per_sec']:,.0f} |"
+            )
+        lines.append("")
+
+    if "mixed_size_workload" in mac and "mixed_size_workload" in lin:
+        mm = mac["mixed_size_workload"]
+        ml = lin["mixed_size_workload"]
+        lines.append("## 10. Mixed-Size GC Workload (10,032 Objects: 32B–8KB + 32×32KB)")
+        lines.append("")
+        lines.append("| Metric | macOS | Linux |")
+        lines.append("|--------|------:|------:|")
+        lines.append(f"| Average cycle time (ms) | {mm['avg_ms']:.2f} | {ml['avg_ms']:.2f} |")
+        lines.append(f"| Throughput (obj/s) | {mm['ops_per_sec']:,.0f} | {ml['ops_per_sec']:,.0f} |")
+        lines.append(f"| STW p50 (µs) | {mm['stw_p50_us']:.1f} | {ml['stw_p50_us']:.1f} |")
+        lines.append(f"| Bytes reclaimed | {mm['bytes_reclaimed']:,} | {ml['bytes_reclaimed']:,} |")
+        lines.append("")
+
+    if cov_mac and cov_lin:
+        lines.append("## 11. Unit Test Code Coverage Summary")
+        lines.append("")
+        lines.append("| File | macOS Line% | macOS Branch% | Linux Line% | Linux Branch% |")
+        lines.append("|------|------------:|--------------:|------------:|--------------:|")
+        mfiles = {f["file"]: f for f in cov_mac["files"]}
+        lfiles = {f["file"]: f for f in cov_lin["files"]}
+        for fname in sorted(set(mfiles) | set(lfiles)):
+            fm = mfiles.get(fname)
+            fl = lfiles.get(fname)
+            ms = f"{fm['line_pct']:.1f}% | {fm['branch_pct']:.1f}%" if fm else "- | -"
+            ls = f"{fl['line_pct']:.1f}% | {fl['branch_pct']:.1f}%" if fl else "- | -"
+            lines.append(f"| `{fname}` | {ms} | {ls} |")
+        tm = cov_mac["totals"]
+        tl = cov_lin["totals"]
+        lines.append(
+            f"| **TOTAL** | **{tm['line_pct']:.1f}%** ({tm['lines_hit']}/{tm['lines_total']}) | **{tm['branch_pct']:.1f}%** | "
+            f"**{tl['line_pct']:.1f}%** ({tl['lines_hit']}/{tl['lines_total']}) | **{tl['branch_pct']:.1f}%** |"
+        )
+        lines.append("")
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    report = "\n".join(lines) + "\n"
+    out_path.write_text(report)
+    print(report)
+    print(f"Wrote comparison report to {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

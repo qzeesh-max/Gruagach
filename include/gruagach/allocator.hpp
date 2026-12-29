@@ -1,0 +1,107 @@
+#pragma once
+
+#include "gruagach/reflection.hpp"
+#include "gruagach/treiber_stack.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace gruagach {
+
+enum class AllocState : std::uint8_t {
+    Active = 0,
+    Aborted = 1,
+    PendingDelete = 2,
+    Freed = 3,
+};
+
+struct alignas(16) AllocHeader {
+    static constexpr std::uint64_t kMagic = 0x4752554147414348ULL;  // "GRUAGACH"
+
+    std::uint64_t magic = kMagic;
+    const TypeDescriptor* desc = nullptr;
+    void* payload = nullptr;
+    std::size_t payload_size = 0;
+    std::size_t block_size = 0;
+    std::uint8_t size_class = 0;
+    std::atomic<std::uint8_t> state{static_cast<std::uint8_t>(AllocState::Active)};
+
+    // Intrusive links for lock-free stacks, TLAB batch lists, and coordinator live list.
+    AllocHeader* intake_next = nullptr;
+    AllocHeader* delete_next = nullptr;
+    AllocHeader* free_next = nullptr;
+    AllocHeader* batch_next = nullptr;
+    AllocHeader* track_next = nullptr;
+    AllocHeader* track_prev = nullptr;
+};
+
+struct SlabChunk {
+    SlabChunk* next = nullptr;
+    std::size_t size = 0;
+};
+
+// Lock-free mmap-backed slab allocator with per-thread slab caches (TLABs),
+// central batch-transfer Treiber stacks, and cache-line-striped stats.
+// Fast-path small allocations and frees execute zero atomics and zero locks.
+class SlabAllocator {
+public:
+    static constexpr std::size_t kNumSizeClasses = 8;
+    static constexpr std::uint8_t kLargeClass = static_cast<std::uint8_t>(kNumSizeClasses);
+    static constexpr std::size_t kSlabSize = 256 * 1024;
+    static constexpr std::size_t kNumStatStripes = 16;
+    static constexpr std::uint32_t kInvalidSlot = ~std::uint32_t{0};
+
+    static constexpr std::array<std::size_t, kNumSizeClasses> kClassSizes = {
+        128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+    };
+    static constexpr std::array<std::size_t, kNumSizeClasses> kTlabBatchSizes = {
+        64, 64, 32, 32, 16, 16, 8, 8,
+    };
+
+    SlabAllocator() noexcept;
+    ~SlabAllocator() noexcept;
+
+    SlabAllocator(const SlabAllocator&) = delete;
+    SlabAllocator& operator=(const SlabAllocator&) = delete;
+
+    AllocHeader* allocate(std::size_t size,
+                          std::size_t alignment,
+                          const TypeDescriptor* desc) noexcept;
+
+    void deallocate(AllocHeader* hdr) noexcept;
+
+    // Returns all free slots cached in the calling thread's TLAB back to
+    // central batch lists so other threads can reuse them immediately.
+    void flush_thread_cache() noexcept;
+
+    static AllocHeader* header_from_payload(void* payload) noexcept;
+
+    std::size_t bytes_allocated() const noexcept;
+    std::size_t alloc_count() const noexcept;
+
+private:
+    struct alignas(64) StatStripe {
+        std::atomic<std::int64_t> bytes{0};
+        std::atomic<std::int64_t> count{0};
+    };
+
+    static std::size_t effective_alignment(std::size_t alignment) noexcept;
+    static std::size_t total_required_bytes(std::size_t size, std::size_t alignment) noexcept;
+    static std::uint8_t select_size_class(std::size_t required) noexcept;
+    static std::size_t round_up_page(std::size_t bytes) noexcept;
+
+    AllocHeader* refill_class_batch(std::uint8_t size_class, std::uint16_t& out_count) noexcept;
+    AllocHeader* pop_small_slot(std::uint8_t size_class) noexcept;
+    void push_small_slot(std::uint8_t size_class, AllocHeader* hdr) noexcept;
+
+    std::array<TreiberStack<AllocHeader, &AllocHeader::batch_next>, kNumSizeClasses> central_batches_{};
+    TreiberStack<SlabChunk, &SlabChunk::next> chunks_{};
+    std::array<StatStripe, kNumStatStripes> stat_stripes_{};
+
+    std::uint32_t slot_idx_ = kInvalidSlot;
+    std::uint64_t generation_ = 0;
+};
+
+}  // namespace gruagach
