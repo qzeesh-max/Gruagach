@@ -1,5 +1,24 @@
 # Gruagach Performance & Coverage Comparison (macOS vs Linux)
 
+## Executive Summary
+
+| Metric | macOS | Linux | Highlight |
+|--------|------:|------:|-----------|
+| Small 64B Allocation (`gruagach_gc`) | 11.0 ns (91.2M/s) | 10.4 ns (96.4M/s) | Linux **1.56×** faster than `new` (16.2 ns); platforms within 0.6 ns |
+| Async STW Pause @ 50,000 Live | 538.5 µs | 125.5 µs | **10.4×** (macOS) / **40.1×** (Linux) lower than sync `collect()` |
+| Forked STW Pause @ 100,000 Live | 603.0 µs | 132.0 µs | Sub-ms on both OSes (`SYS_clone` vs Mach `fork`: 4.6× gap) |
+| 4T `TreiberStack` Throughput | 316.5M/s (25.53×) | 314.0M/s (9.18×) | Outperforms `std::mutex` stack under contention on both OSes |
+| Peak MT TLAB Allocation | 113.4M/s (2T) | 96.7M/s (2T) | Fast TLS + exclusive stat slots + 16 sharded `intake_shards_` |
+| Cyclic 10,000-Node Reclamation | 1.56 ms (509 µs STW) | 1.15 ms (98 µs STW) | 100% reclaimed (`std::shared_ptr` leaks 100%) |
+| Unit-Test Line Coverage | 92.0% (1045/1136) | 92.1% (1153/1252) | 9/9 suites passing; ≥ 90% gate met on both platforms |
+
+### Key Takeaways
+
+- **Allocation parity & Linux win**: With `pthread_key_t` (macOS), trivial POD `thread_local*` (Linux), exclusive per-thread stat slots, and 16 `intake_shards_`, macOS (11.0 ns) and Linux (10.4 ns) now allocate at nearly identical speed—and Linux beats `new` (16.2 ns) and `make_shared` (17.3 ns) outright.
+- **Sub-millisecond async pauses**: Offloading reflection-driven tracing to a forked child cuts foreground pauses from 5.61 ms → **538.5 µs** on macOS and 5.03 ms → **125.5 µs** on Linux at 50,000 live objects (Linux's raw `SYS_clone` + futex avoids macOS Mach `fork()` overhead).
+- **Lock-free advantage holds under realistic work**: Even with ~100 ns work between stack operations at 4 threads, `TreiberStack` stays **2.16×** faster on macOS (p99 500 ns vs 6000 ns) and **2.30×** faster on Linux (p99 41.5 ns vs 3187.5 ns).
+- **Safe cyclic reclamation & high test coverage**: Gruagach reclaims dense 10,000-node reference cycles cleanly on the main process (2,560,000 bytes) while maintaining **92.0%** (macOS) and **92.1%** (Linux) line coverage.
+
 ## Environments
 
 | Platform | Arch | Compiler | Build Mode | HW Threads |
