@@ -8,6 +8,10 @@
   A <strong>C++26 reflection-powered</strong>, <strong>fork-based</strong>, <strong>conservative-root / precise-heap</strong> garbage collector for <strong>macOS</strong>, <strong>Linux</strong> (ARM64 &amp; x86_64), and <strong>Windows</strong> (<code>x86_64-w64-mingw32</code> / Wine) built with GCC 16 (<code>-std=c++26 -freflection</code>).
 </p>
 
+## Why "Gruagach"?
+
+In Scottish Gaelic folklore, the **Gruagach** (a cousin of the brownie) is a protective household spirit that quietly watches over a homestead, keeping watch over the livestock and tidying up behind the scenes while the household rests—much like this collector, which takes a brief snapshot, inspects your heap quietly from a background forked process (or snapshot thread on Windows), and leaves your main process to clean up only what is no longer needed.
+
 ## Design Overview
 
 - **C++26 Reflection Layout Discovery (`include/gruagach/reflection.hpp`)**: Uses `<meta>` (`^^T`, `std::meta::nonstatic_data_members_of`, `std::meta::bases_of`, `std::meta::annotations_of_with_type`, `std::define_static_array`) to build compile-time `TypeDescriptor` tables for every managed type—including private members, inherited bases (multiple and skipping virtual bases), nested structs, fixed/multi-dimensional arrays, `std::array`, `std::atomic<T*>`, `std::vector`, and `std::optional` (while skipping unannotated raw pointers).
