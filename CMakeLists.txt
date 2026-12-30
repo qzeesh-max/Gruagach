@@ -21,6 +21,7 @@ set(GRUAGACH_COMPILE_OPTIONS
 add_library(gruagach STATIC
     src/allocator.cpp
     src/gc_log.cpp
+    src/memory_pressure.cpp
     src/thread_snapshot.cpp
     src/collector.cpp
 )
@@ -75,6 +76,7 @@ gruagach_add_test(test_gc_drain tests/test_gc_drain.cpp)
 gruagach_add_test(test_gc_exit_drain tests/test_gc_exit_drain.cpp)
 gruagach_add_test(test_gc_logging tests/test_gc_logging.cpp)
 gruagach_add_test(test_gc_destruction_order tests/test_gc_destruction_order.cpp)
+gruagach_add_test(test_gc_auto_trigger tests/test_gc_auto_trigger.cpp)
 
 add_executable(gruagach_demo examples/demo.cpp)
 target_link_libraries(gruagach_demo PRIVATE gruagach)

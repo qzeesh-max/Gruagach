@@ -2,12 +2,14 @@
 
 #include "gruagach/allocator.hpp"
 #include "gruagach/gc_log.hpp"
+#include "gruagach/memory_pressure.hpp"
 #include "gruagach/reflection.hpp"
 #include "gruagach/thread_snapshot.hpp"
 #include "gruagach/treiber_stack.hpp"
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -18,11 +20,44 @@ namespace gruagach {
 
 std::int64_t current_process_id() noexcept;
 
+enum class AutoCollectMode : std::uint8_t {
+    Disabled = 0,
+    Async = 1,
+    Sync = 2,
+};
+
+enum class AutoDeletePolicy : std::uint8_t {
+    Explicit = 0,
+    OnTrigger = 1,
+    BoundedOnTrigger = 2,
+};
+
 struct CollectorConfig {
     bool scan_globals = true;
-    std::size_t auto_collect_threshold_bytes = 0;  // 0 = manual collection
+    std::size_t auto_collect_threshold_bytes = 0;  // Legacy shorthand: if > 0 and auto_mode == Disabled, enables Async with this min_heap_bytes
     bool drain_on_exit = true;
     bool ordered_destruction = true;
+
+    // Automatic GC triggering & pacing parameters.
+    AutoCollectMode auto_mode = AutoCollectMode::Disabled;
+    AutoDeletePolicy auto_delete_policy = AutoDeletePolicy::OnTrigger;
+    std::size_t min_heap_bytes = 4 * 1024 * 1024;      // Floor for adaptive trigger target
+    std::uint32_t heap_growth_percent = 100;           // Go GOGC style: live * (100 + pct) / 100
+    std::size_t soft_memory_limit_bytes = 0;           // Go GOMEMLIMIT / JVM SoftMaxHeapSize (0 = off)
+    std::uint32_t soft_limit_trigger_percent = 85;     // JVM IHOP % of soft_memory_limit_bytes
+    std::size_t alloc_trigger_bytes = 0;               // Cumulative allocation budget since last GC (0 = off)
+    std::uint32_t min_gc_interval_ms = 10;             // Anti-thrashing cooldown (bypassed by Critical/OOM)
+    std::uint32_t max_gc_interval_ms = 0;              // Periodic background trigger when allocations occurred (0 = off)
+    std::size_t max_deletes_per_trigger = 256;         // Batch cap when auto_delete_policy == BoundedOnTrigger
+    bool oom_collect_retry = true;                     // Sync collect + retry once if vm_alloc returns nullptr
+
+    // Cross-platform OS memory-pressure monitoring (macOS/Linux/cgroup/PSI/Windows).
+    bool enable_os_memory_pressure = false;
+    std::uint32_t memory_pressure_poll_ms = 250;
+    std::uint32_t pressure_warning_avail_percent = 15;
+    std::uint32_t pressure_critical_avail_percent = 5;
+    std::uint32_t pressure_growth_divisor = 2;
+
     GcLogConfig log{};
 };
 
@@ -30,6 +65,9 @@ struct CollectionStats {
     static constexpr std::size_t kAgeBuckets = kGcAgeBuckets;
 
     std::uint64_t cycle_id = 0;
+    GcTriggerCause trigger_cause = GcTriggerCause::ManualSync;
+    MemoryPressureLevel pressure_level = MemoryPressureLevel::Normal;
+    std::size_t next_trigger_bytes = 0;
     std::size_t live_objects = 0;
     std::size_t collected_objects = 0;
     std::size_t bytes_reclaimed = 0;
@@ -98,11 +136,33 @@ public:
     // object destructors, and returns memory to the slab allocator.
     std::size_t process_deletes() noexcept;
 
+    // Like process_deletes(), but caps the number of destructors executed per call
+    // (0 = unlimited). Useful for bounding foreground latency.
+    std::size_t process_deletes_bounded(std::size_t max_count) noexcept;
+
     // Drains pending_deletes_, all intake shards, and all remaining tracked
     // objects without forking. Executes ~T() for Active objects on the calling
     // thread (skipping Aborted allocations) and deallocates/unmaps all blocks.
     // Automatically invoked by ~Collector() when config_.drain_on_exit is true.
     std::size_t drain_all() noexcept;
+
+    // Queries OS (or container cgroup) memory pressure using configured thresholds.
+    MemoryPressureSnapshot query_memory_pressure() const noexcept;
+
+    // Overrides detected OS pressure level for deterministic testing/tuning.
+    void simulate_memory_pressure(MemoryPressureLevel level, bool enabled = true) noexcept;
+
+    std::size_t next_auto_trigger_bytes() const noexcept {
+        return next_trigger_bytes_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t auto_trigger_count() const noexcept {
+        return auto_trigger_count_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t total_bytes_allocated() const noexcept {
+        return allocator_.total_bytes_allocated();
+    }
 
     // Lock-free explicit root registration.
     bool add_root(void** slot) noexcept;
@@ -141,18 +201,36 @@ private:
         std::size_t threads_snapshotted = 0;
         std::size_t adopted_objects = 0;
         std::uint16_t tenuring_threshold = 4;
+        GcTriggerCause cause = GcTriggerCause::ManualSync;
         bool is_async = false;
         bool valid = false;
     };
 
-    ForkCycle start_fork_cycle(bool is_async) noexcept;
+    CollectionStats collect_with_cause(GcTriggerCause cause);
+    bool collect_async_with_cause(GcTriggerCause cause);
+    ForkCycle start_fork_cycle(bool is_async, GcTriggerCause cause) noexcept;
     std::size_t splice_adopted_locked(AllocHeader* adopted) noexcept;
     void unlink_locked(AllocHeader* hdr) noexcept;
     CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
-    std::size_t process_deletes_impl(bool emit_log, std::uint64_t* out_delete_us) noexcept;
+    std::size_t process_deletes_impl(bool emit_log,
+                                     std::uint64_t* out_delete_us,
+                                     std::size_t max_count = 0) noexcept;
     std::size_t drain_all_impl(bool is_exit) noexcept;
     void destroy_and_deallocate_batch(AllocHeader** headers, std::size_t count) noexcept;
     std::uint64_t uptime_us() const noexcept;
+
+    // Automatic triggering & adaptive pacing helpers (slow path only).
+    MemoryPressureLevel effective_pressure_level() const noexcept;
+    std::size_t compute_next_trigger_bytes(std::size_t live_bytes,
+                                           MemoryPressureLevel pressure) const noexcept;
+    void update_pacing_after_cycle(std::size_t live_bytes,
+                                   std::uint64_t cycle_end_us) noexcept;
+    void refresh_pacing_target() noexcept;
+    void maybe_auto_trigger(std::size_t block_size, std::uint8_t size_class) noexcept;
+    void try_oom_recover() noexcept;
+    void update_watcher_thread() noexcept;
+    void stop_watcher_thread() noexcept;
+    void watcher_loop() noexcept;
 
 #if !defined(_WIN32)
     [[gnu::noinline]] void run_child_collector(int write_fd,
@@ -194,9 +272,45 @@ private:
     std::atomic<std::uint32_t> alloc_cycle_{0};
     std::uint64_t start_time_us_ = 0;
 
+    // Lock-free cached trigger & pacing state read on the allocator slow path.
+    alignas(64) std::atomic<bool> auto_trigger_active_{false};
+    std::atomic<bool> oom_collect_retry_{true};
+    std::atomic<std::uint8_t> effective_auto_mode_{0};
+    std::atomic<std::uint8_t> auto_delete_policy_{static_cast<std::uint8_t>(AutoDeletePolicy::OnTrigger)};
+    std::atomic<std::size_t> max_deletes_per_trigger_{256};
+    std::atomic<std::size_t> effective_min_heap_bytes_{4 * 1024 * 1024};
+    std::atomic<std::uint32_t> heap_growth_percent_{100};
+    std::atomic<std::size_t> soft_trigger_bytes_{0};
+    std::atomic<std::size_t> alloc_trigger_bytes_{0};
+    std::atomic<std::uint64_t> min_gc_interval_us_{10'000};
+    std::atomic<std::uint64_t> max_gc_interval_us_{0};
+    std::atomic<std::uint32_t> pressure_growth_divisor_{2};
+    std::atomic<std::size_t> next_trigger_bytes_{4 * 1024 * 1024};
+    std::atomic<std::size_t> last_live_bytes_{0};
+    std::atomic<std::uint64_t> last_gc_end_us_{0};
+    std::atomic<std::uint64_t> last_gc_total_alloc_bytes_{0};
+    std::atomic<std::uint64_t> auto_trigger_count_{0};
+
+    // Cached OS / simulated memory pressure state.
+    std::atomic<std::uint8_t> os_pressure_level_{static_cast<std::uint8_t>(MemoryPressureLevel::Normal)};
+    std::atomic<bool> sim_pressure_enabled_{false};
+    std::atomic<std::uint8_t> sim_pressure_level_{static_cast<std::uint8_t>(MemoryPressureLevel::Normal)};
+    std::atomic<std::uint64_t> cached_rss_bytes_{0};
+    std::atomic<std::uint32_t> memory_pressure_poll_ms_{250};
+    std::atomic<bool> enable_os_memory_pressure_{false};
+    std::atomic<std::uint32_t> pressure_warning_avail_percent_{15};
+    std::atomic<std::uint32_t> pressure_critical_avail_percent_{5};
+
     AsyncGcLogger logger_{};
     std::mutex reaper_mutex_{};
     std::thread reaper_thread_{};
+
+    std::mutex watcher_lifecycle_mutex_{};
+    std::mutex watcher_mutex_{};
+    std::condition_variable watcher_cv_{};
+    bool watcher_stop_ = false;
+    bool watcher_running_ = false;
+    std::thread watcher_thread_{};
 
     mutable std::mutex stats_mutex_{};
     CollectionStats last_stats_{};

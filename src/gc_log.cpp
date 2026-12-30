@@ -168,11 +168,34 @@ void format_gc_bytes(std::size_t bytes, char* out, std::size_t cap) noexcept {
     }
 }
 
+const char* gc_trigger_cause_name(GcTriggerCause cause) noexcept {
+    switch (cause) {
+        case GcTriggerCause::ManualSync:
+            return "Sync Collect";
+        case GcTriggerCause::ManualAsync:
+            return "Async Collect";
+        case GcTriggerCause::HeapThreshold:
+            return "Auto Heap Threshold";
+        case GcTriggerCause::AllocRate:
+            return "Auto Alloc Rate";
+        case GcTriggerCause::SoftMemoryLimit:
+            return "Auto Soft Limit";
+        case GcTriggerCause::OsMemoryPressure:
+            return "OS Memory Pressure";
+        case GcTriggerCause::OomFallback:
+            return "OOM Recovery";
+        case GcTriggerCause::PeriodicTimer:
+            return "Auto Periodic";
+        default:
+            return "Collect";
+    }
+}
+
 void log_pause_snapshot(const GcLogConfig& cfg, const GcLogPauseEvent& ev) noexcept {
     if (cfg.level == GcLogLevel::Off) {
         return;
     }
-    const char* cause = ev.is_async ? "Async Collect" : "Sync Collect";
+    const char* cause = gc_trigger_cause_name(ev.cause);
 
     if (static_cast<std::uint8_t>(cfg.level) >= static_cast<std::uint8_t>(GcLogLevel::Debug)) {
         emit_formatted(cfg, GcLogLevel::Debug, nullptr, "gc,start", ev.uptime_us, true, ev.cycle_id,

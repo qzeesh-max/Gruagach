@@ -18,6 +18,19 @@ enum class GcLogLevel : std::uint8_t {
     Trace = 3,
 };
 
+enum class GcTriggerCause : std::uint8_t {
+    ManualSync = 0,
+    ManualAsync = 1,
+    HeapThreshold = 2,
+    AllocRate = 3,
+    SoftMemoryLimit = 4,
+    OsMemoryPressure = 5,
+    OomFallback = 6,
+    PeriodicTimer = 7,
+};
+
+const char* gc_trigger_cause_name(GcTriggerCause cause) noexcept;
+
 using GcLogSink = void (*)(const char* line, std::size_t len, void* user_data) noexcept;
 
 struct GcLogConfig {
@@ -43,6 +56,7 @@ struct GcLogPauseEvent {
     std::uint64_t cycle_id = 0;
     std::uint64_t uptime_us = 0;
     bool is_async = false;
+    GcTriggerCause cause = GcTriggerCause::ManualSync;
     std::size_t threads_snapshotted = 0;
     std::size_t adopted_objects = 0;
     std::uint64_t suspend_us = 0;

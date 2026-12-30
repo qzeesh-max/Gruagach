@@ -58,6 +58,7 @@ public:
     static constexpr std::size_t kSlabSize = 256 * 1024;
     static constexpr std::size_t kNumDirectStatSlots = 64;
     static constexpr std::uint32_t kInvalidSlot = ~std::uint32_t{0};
+    static constexpr std::uint32_t kAllocSlowPathFlag = 0x80000000u;
 
     static constexpr std::array<std::size_t, kNumSizeClasses> kClassSizes = {
         128, 256, 512, 1024, 2048, 4096, 8192, 16384,
@@ -69,12 +70,15 @@ public:
     struct alignas(64) DirectStatSlot {
         std::atomic<std::int64_t> bytes{0};
         std::atomic<std::int64_t> count{0};
+        std::atomic<std::uint64_t> total_alloc_bytes{0};
         std::atomic<bool> claimed{false};
     };
+    static_assert(sizeof(DirectStatSlot) == 64, "DirectStatSlot must fit in one cache line");
 
     struct alignas(64) StatStripe {
         std::atomic<std::int64_t> bytes{0};
         std::atomic<std::int64_t> count{0};
+        std::atomic<std::uint64_t> total_alloc_bytes{0};
     };
 
     SlabAllocator() noexcept;
@@ -98,6 +102,7 @@ public:
 
     std::size_t bytes_allocated() const noexcept;
     std::size_t alloc_count() const noexcept;
+    std::uint64_t total_bytes_allocated() const noexcept;
 
 private:
     friend struct ThreadSlabCache;
@@ -108,7 +113,10 @@ private:
     static std::size_t round_up_page(std::size_t bytes) noexcept;
 
     DirectStatSlot* claim_stat_slot() noexcept;
-    void release_stat_slot(DirectStatSlot* slot, std::int64_t bytes, std::int64_t count) noexcept;
+    void release_stat_slot(DirectStatSlot* slot,
+                           std::int64_t bytes,
+                           std::int64_t count,
+                           std::uint64_t total_alloc_bytes) noexcept;
     void bind_tlab(ThreadSlabCache* tlab) noexcept;
     void detach_tlab(ThreadSlabCache* tlab) noexcept;
 

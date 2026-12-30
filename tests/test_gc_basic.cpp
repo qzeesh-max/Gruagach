@@ -121,6 +121,32 @@ static GraphNode* g_global_root = nullptr;
 void scrub_stack() {
     volatile std::uintptr_t buf[2048]{};
     asm volatile("" : : "r"(buf) : "memory");
+#if defined(__aarch64__)
+    // Clear caller-saved integer registers so stale GC pointers from prior calls
+    // are not spilled into the collector's own stack frame under -O3.
+    asm volatile(
+        "mov x1, xzr\n"
+        "mov x2, xzr\n"
+        "mov x3, xzr\n"
+        "mov x4, xzr\n"
+        "mov x5, xzr\n"
+        "mov x6, xzr\n"
+        "mov x7, xzr\n"
+        "mov x8, xzr\n"
+        "mov x9, xzr\n"
+        "mov x10, xzr\n"
+        "mov x11, xzr\n"
+        "mov x12, xzr\n"
+        "mov x13, xzr\n"
+        "mov x14, xzr\n"
+        "mov x15, xzr\n"
+        "mov x16, xzr\n"
+        "mov x17, xzr\n"
+        :
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+#endif
 }
 
 [[gnu::noinline]] void alloc_garbage_tracked(int count) {

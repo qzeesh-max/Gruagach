@@ -32,6 +32,7 @@ struct ThreadSlabCache {
     SlabAllocator::DirectStatSlot* stat_slot = nullptr;
     std::int64_t local_bytes = 0;
     std::int64_t local_count = 0;
+    std::uint64_t local_total_alloc_bytes = 0;
 
     std::array<AllocHeader*, SlabAllocator::kNumSizeClasses> heads{};
     std::array<std::uint16_t, SlabAllocator::kNumSizeClasses> counts{};
@@ -45,6 +46,7 @@ struct ThreadSlabCache {
         stat_slot = nullptr;
         local_bytes = 0;
         local_count = 0;
+        local_total_alloc_bytes = 0;
     }
 
     void flush_to_owner() noexcept;
@@ -345,7 +347,8 @@ SlabAllocator::DirectStatSlot* SlabAllocator::claim_stat_slot() noexcept {
 
 void SlabAllocator::release_stat_slot(DirectStatSlot* slot,
                                       std::int64_t bytes,
-                                      std::int64_t count) noexcept {
+                                      std::int64_t count,
+                                      std::uint64_t total_alloc_bytes) noexcept {
     if (slot == nullptr) {
         return;
     }
@@ -355,8 +358,12 @@ void SlabAllocator::release_stat_slot(DirectStatSlot* slot,
     if (count != 0) {
         overflow_stripe_.count.fetch_add(count, std::memory_order_relaxed);
     }
+    if (total_alloc_bytes != 0) {
+        overflow_stripe_.total_alloc_bytes.fetch_add(total_alloc_bytes, std::memory_order_relaxed);
+    }
     slot->bytes.store(0, std::memory_order_relaxed);
     slot->count.store(0, std::memory_order_relaxed);
+    slot->total_alloc_bytes.store(0, std::memory_order_relaxed);
     slot->claimed.store(false, std::memory_order_release);
 }
 
@@ -374,6 +381,7 @@ void SlabAllocator::bind_tlab(ThreadSlabCache* tlab) noexcept {
     tlab->stat_slot = claim_stat_slot();
     tlab->local_bytes = 0;
     tlab->local_count = 0;
+    tlab->local_total_alloc_bytes = 0;
 }
 
 void SlabAllocator::detach_tlab(ThreadSlabCache* tlab) noexcept {
@@ -389,7 +397,8 @@ void SlabAllocator::detach_tlab(ThreadSlabCache* tlab) noexcept {
             tlab->counts[sc] = 0;
         }
     }
-    release_stat_slot(tlab->stat_slot, tlab->local_bytes, tlab->local_count);
+    release_stat_slot(tlab->stat_slot, tlab->local_bytes, tlab->local_count,
+                      tlab->local_total_alloc_bytes);
     tlab->reset_local();
 }
 
@@ -423,6 +432,14 @@ std::size_t SlabAllocator::alloc_count() const noexcept {
         total += s.count.load(std::memory_order_relaxed);
     }
     return total > 0 ? static_cast<std::size_t>(total) : 0;
+}
+
+std::uint64_t SlabAllocator::total_bytes_allocated() const noexcept {
+    std::uint64_t total = overflow_stripe_.total_alloc_bytes.load(std::memory_order_relaxed);
+    for (const auto& s : direct_stats_) {
+        total += s.total_alloc_bytes.load(std::memory_order_relaxed);
+    }
+    return total;
 }
 
 std::size_t SlabAllocator::effective_alignment(std::size_t alignment) noexcept {
@@ -598,11 +615,12 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
     // Single TLS lookup per allocation (eliminates multiple emutls calls on macOS).
     ThreadSlabCache* tlab = get_tlab();
     if (out_shard != nullptr) {
-        *out_shard = tlab != nullptr ? tlab->shard_idx : 0u;
+        *out_shard = (tlab != nullptr ? tlab->shard_idx : 0u) & ~kAllocSlowPathFlag;
     }
 
     void* block = nullptr;
     std::size_t block_size = 0;
+    bool hit_slow_path = false;
 
     if (size_class < kNumSizeClasses) {
         block_size = kClassSizes[size_class];
@@ -615,9 +633,11 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
             }
         }
         if (block == nullptr) {
+            hit_slow_path = true;
             block = pop_small_slot_slow(tlab, size_class);
         }
     } else {
+        hit_slow_path = true;
         block_size = round_up_page(required);
         block = vm_alloc(block_size);
     }
@@ -661,12 +681,22 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
         tlab->stat_slot != nullptr) {
         tlab->local_bytes += static_cast<std::int64_t>(block_size);
         tlab->local_count += 1;
+        tlab->local_total_alloc_bytes += static_cast<std::uint64_t>(block_size);
         tlab->stat_slot->bytes.store(tlab->local_bytes, std::memory_order_relaxed);
         tlab->stat_slot->count.store(tlab->local_count, std::memory_order_relaxed);
+        if (hit_slow_path) {
+            tlab->stat_slot->total_alloc_bytes.store(tlab->local_total_alloc_bytes,
+                                                     std::memory_order_relaxed);
+        }
     } else {
         overflow_stripe_.bytes.fetch_add(static_cast<std::int64_t>(block_size),
                                          std::memory_order_relaxed);
         overflow_stripe_.count.fetch_add(1, std::memory_order_relaxed);
+        overflow_stripe_.total_alloc_bytes.fetch_add(static_cast<std::uint64_t>(block_size),
+                                                     std::memory_order_relaxed);
+    }
+    if (hit_slow_path && out_shard != nullptr) {
+        *out_shard |= kAllocSlowPathFlag;
     }
     return hdr;
 }

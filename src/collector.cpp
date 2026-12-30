@@ -525,6 +525,8 @@ Collector::Collector() noexcept : start_time_us_(now_us()) {
     for (auto& slot : explicit_roots_) {
         slot.store(nullptr, std::memory_order_relaxed);
     }
+    last_gc_end_us_.store(start_time_us_, std::memory_order_relaxed);
+    refresh_pacing_target();
     if (const char* env_log = std::getenv("GRUAGACH_GC_LOG"); env_log != nullptr) {
         const GcLogLevel parsed = parse_gc_log_level_env(env_log);
         if (parsed != GcLogLevel::Off) {
@@ -536,6 +538,7 @@ Collector::Collector() noexcept : start_time_us_(now_us()) {
 }
 
 Collector::~Collector() noexcept {
+    stop_watcher_thread();
     if (config_.drain_on_exit) {
         (void)drain_all_impl(true);
     } else {
@@ -548,8 +551,63 @@ Collector::~Collector() noexcept {
 }
 
 void Collector::configure(const CollectorConfig& config) noexcept {
+    const std::uint64_t prev_max_interval = max_gc_interval_us_.load(std::memory_order_relaxed);
     config_ = config;
     logger_.configure(config_.log);
+
+    AutoCollectMode eff_mode = config_.auto_mode;
+    std::size_t eff_min_heap = config_.min_heap_bytes;
+    if (eff_mode == AutoCollectMode::Disabled && config_.auto_collect_threshold_bytes > 0) {
+        eff_mode = AutoCollectMode::Async;
+        eff_min_heap = config_.auto_collect_threshold_bytes;
+    }
+
+    std::size_t soft_trigger = 0;
+    if (config_.soft_memory_limit_bytes > 0) {
+        const std::uint32_t pct =
+            config_.soft_limit_trigger_percent == 0 ? 1u :
+            (config_.soft_limit_trigger_percent > 100u ? 100u : config_.soft_limit_trigger_percent);
+        const std::size_t lim = config_.soft_memory_limit_bytes;
+        soft_trigger = (lim / 100u) * pct + ((lim % 100u) * pct) / 100u;
+        if (soft_trigger == 0) {
+            soft_trigger = 1;
+        }
+    }
+
+    const std::uint64_t new_max_interval =
+        static_cast<std::uint64_t>(config_.max_gc_interval_ms) * 1000ULL;
+
+    oom_collect_retry_.store(config_.oom_collect_retry, std::memory_order_relaxed);
+    effective_auto_mode_.store(static_cast<std::uint8_t>(eff_mode), std::memory_order_relaxed);
+    auto_delete_policy_.store(static_cast<std::uint8_t>(config_.auto_delete_policy),
+                              std::memory_order_relaxed);
+    max_deletes_per_trigger_.store(config_.max_deletes_per_trigger, std::memory_order_relaxed);
+    effective_min_heap_bytes_.store(eff_min_heap, std::memory_order_relaxed);
+    heap_growth_percent_.store(config_.heap_growth_percent, std::memory_order_relaxed);
+    soft_trigger_bytes_.store(soft_trigger, std::memory_order_relaxed);
+    alloc_trigger_bytes_.store(config_.alloc_trigger_bytes, std::memory_order_relaxed);
+    min_gc_interval_us_.store(static_cast<std::uint64_t>(config_.min_gc_interval_ms) * 1000ULL,
+                              std::memory_order_relaxed);
+    max_gc_interval_us_.store(new_max_interval, std::memory_order_relaxed);
+    pressure_growth_divisor_.store(config_.pressure_growth_divisor > 0 ? config_.pressure_growth_divisor : 1u,
+                                   std::memory_order_relaxed);
+    enable_os_memory_pressure_.store(config_.enable_os_memory_pressure, std::memory_order_relaxed);
+    memory_pressure_poll_ms_.store(config_.memory_pressure_poll_ms > 0 ? config_.memory_pressure_poll_ms : 1u,
+                                   std::memory_order_relaxed);
+    pressure_warning_avail_percent_.store(config_.pressure_warning_avail_percent,
+                                          std::memory_order_relaxed);
+    pressure_critical_avail_percent_.store(config_.pressure_critical_avail_percent,
+                                           std::memory_order_relaxed);
+
+    if (prev_max_interval == 0 && new_max_interval > 0) {
+        last_gc_end_us_.store(now_us(), std::memory_order_relaxed);
+        last_gc_total_alloc_bytes_.store(allocator_.total_bytes_allocated(),
+                                         std::memory_order_relaxed);
+    }
+
+    refresh_pacing_target();
+    auto_trigger_active_.store(eff_mode != AutoCollectMode::Disabled, std::memory_order_release);
+    update_watcher_thread();
 }
 
 void Collector::set_log_level(GcLogLevel level) noexcept {
@@ -570,13 +628,403 @@ std::uint64_t Collector::uptime_us() const noexcept {
     return now >= start_time_us_ ? (now - start_time_us_) : 0;
 }
 
+MemoryPressureLevel Collector::effective_pressure_level() const noexcept {
+    if (sim_pressure_enabled_.load(std::memory_order_relaxed)) {
+        return static_cast<MemoryPressureLevel>(
+            sim_pressure_level_.load(std::memory_order_relaxed));
+    }
+    return static_cast<MemoryPressureLevel>(
+        os_pressure_level_.load(std::memory_order_relaxed));
+}
+
+MemoryPressureSnapshot Collector::query_memory_pressure() const noexcept {
+    MemoryPressureThresholds t{};
+    t.warning_avail_percent = pressure_warning_avail_percent_.load(std::memory_order_relaxed);
+    t.critical_avail_percent = pressure_critical_avail_percent_.load(std::memory_order_relaxed);
+    MemoryPressureSnapshot snap = query_os_memory_pressure(t);
+    if (sim_pressure_enabled_.load(std::memory_order_relaxed)) {
+        snap.level = static_cast<MemoryPressureLevel>(
+            sim_pressure_level_.load(std::memory_order_relaxed));
+    }
+    return snap;
+}
+
+void Collector::simulate_memory_pressure(MemoryPressureLevel level, bool enabled) noexcept {
+    sim_pressure_level_.store(static_cast<std::uint8_t>(level), std::memory_order_relaxed);
+    sim_pressure_enabled_.store(enabled, std::memory_order_release);
+    refresh_pacing_target();
+    {
+        std::lock_guard<std::mutex> lock(watcher_mutex_);
+    }
+    watcher_cv_.notify_all();
+}
+
+std::size_t Collector::compute_next_trigger_bytes(std::size_t live_bytes,
+                                                  MemoryPressureLevel pressure) const noexcept {
+    const std::size_t min_heap = effective_min_heap_bytes_.load(std::memory_order_relaxed);
+    const std::size_t soft_trig = soft_trigger_bytes_.load(std::memory_order_relaxed);
+    const std::uint32_t base_growth = heap_growth_percent_.load(std::memory_order_relaxed);
+    const std::uint32_t divisor = pressure_growth_divisor_.load(std::memory_order_relaxed);
+
+    std::uint32_t eff_growth = base_growth;
+    std::size_t eff_min = min_heap;
+    if (pressure == MemoryPressureLevel::Warning) {
+        eff_growth = base_growth > 0 ? std::max<std::uint32_t>(1u, base_growth / std::max<std::uint32_t>(1u, divisor)) : 0u;
+    } else if (pressure == MemoryPressureLevel::Critical) {
+        eff_growth = 0u;
+        eff_min = 0u;
+    }
+
+    // Overflow-safe: target = live_bytes * (100 + eff_growth) / 100
+    std::size_t growth_add = 0;
+    const std::size_t max_sz = ~std::size_t{0};
+    if (eff_growth > 0 && live_bytes > 0) {
+        const std::size_t q = live_bytes / 100u;
+        const std::size_t r = live_bytes % 100u;
+        if (q > max_sz / eff_growth) {
+            growth_add = max_sz - live_bytes;
+        } else {
+            const std::size_t part1 = q * eff_growth;
+            const std::size_t part2 = (r * eff_growth) / 100u;
+            growth_add = (part1 > max_sz - part2) ? (max_sz - live_bytes) : (part1 + part2);
+        }
+    }
+    std::size_t target = (live_bytes > max_sz - growth_add) ? max_sz : (live_bytes + growth_add);
+
+    if (target < eff_min) {
+        target = eff_min;
+    }
+    if (soft_trig > 0 && (target == 0 || target > soft_trig)) {
+        target = soft_trig;
+    }
+    return target;
+}
+
+void Collector::refresh_pacing_target() noexcept {
+    const std::size_t live = last_live_bytes_.load(std::memory_order_relaxed);
+    const MemoryPressureLevel pressure = effective_pressure_level();
+    const std::size_t next = compute_next_trigger_bytes(live, pressure);
+    next_trigger_bytes_.store(next, std::memory_order_relaxed);
+}
+
+void Collector::update_pacing_after_cycle(std::size_t live_bytes,
+                                          std::uint64_t cycle_end_us) noexcept {
+    last_live_bytes_.store(live_bytes, std::memory_order_relaxed);
+    last_gc_end_us_.store(cycle_end_us, std::memory_order_relaxed);
+    last_gc_total_alloc_bytes_.store(allocator_.total_bytes_allocated(),
+                                     std::memory_order_relaxed);
+    const std::size_t next = compute_next_trigger_bytes(live_bytes, effective_pressure_level());
+    next_trigger_bytes_.store(next, std::memory_order_relaxed);
+}
+
+[[gnu::noinline]] void Collector::try_oom_recover() noexcept {
+    thread_local bool t_in_oom_recover = false;
+    if (t_in_oom_recover) {
+        return;
+    }
+    t_in_oom_recover = true;
+    allocator_.flush_thread_cache();
+    (void)collect_with_cause(GcTriggerCause::OomFallback);
+    auto_trigger_count_.fetch_add(1, std::memory_order_relaxed);
+    t_in_oom_recover = false;
+}
+
+[[gnu::noinline]] void Collector::maybe_auto_trigger(std::size_t block_size,
+                                                     std::uint8_t size_class) noexcept {
+    thread_local bool t_in_auto_trigger = false;
+    if (t_in_auto_trigger) {
+        return;
+    }
+    t_in_auto_trigger = true;
+
+    struct Guard {
+        bool& flag;
+        ~Guard() noexcept { flag = false; }
+    } guard{t_in_auto_trigger};
+
+    // Keep allocator stats visible to `allocate()` slow-path checks cleanly.
+    // OnTrigger opportunistic delete dispatch runs bounded batches to avoid latency spikes.
+    if (next_trigger_bytes_.load(std::memory_order_relaxed) == 0 &&
+        effective_auto_mode_.load(std::memory_order_relaxed) !=
+            static_cast<std::uint8_t>(AutoCollectMode::Disabled)) {
+        refresh_pacing_target();
+    }
+    const auto del_policy = static_cast<AutoDeletePolicy>(
+        auto_delete_policy_.load(std::memory_order_relaxed));
+    if (del_policy != AutoDeletePolicy::Explicit &&
+        pending_delete_count_.load(std::memory_order_acquire) > 0) {
+        const std::size_t cap =
+            (del_policy == AutoDeletePolicy::BoundedOnTrigger)
+                ? max_deletes_per_trigger_.load(std::memory_order_relaxed)
+                : 0u;
+        (void)process_deletes_impl(true, nullptr, cap);
+    }
+
+    const auto mode = static_cast<AutoCollectMode>(
+        effective_auto_mode_.load(std::memory_order_relaxed));
+    if (mode == AutoCollectMode::Disabled) {
+        return;
+    }
+
+    thread_local std::size_t t_slow_accum_bytes = 0;
+    const std::size_t batch_bytes =
+        (size_class < SlabAllocator::kNumSizeClasses)
+            ? (SlabAllocator::kTlabBatchSizes[size_class] * block_size)
+            : block_size;
+    t_slow_accum_bytes += batch_bytes;
+
+    const MemoryPressureLevel pressure = effective_pressure_level();
+    const std::size_t next_trig = next_trigger_bytes_.load(std::memory_order_relaxed);
+    const std::size_t alloc_trig = alloc_trigger_bytes_.load(std::memory_order_relaxed);
+    const std::size_t soft_trig = soft_trigger_bytes_.load(std::memory_order_relaxed);
+
+    std::size_t smallest_target = next_trig;
+    if (alloc_trig > 0 && (smallest_target == 0 || alloc_trig < smallest_target)) {
+        smallest_target = alloc_trig;
+    }
+    std::size_t check_quantum = smallest_target / 4u;
+    if (check_quantum < 16384u) {
+        check_quantum = 16384u;
+    } else if (check_quantum > 262144u) {
+        check_quantum = 262144u;
+    }
+
+    const bool force_check =
+        (pressure != MemoryPressureLevel::Normal) ||
+        (size_class >= SlabAllocator::kNumSizeClasses) ||
+        (t_slow_accum_bytes >= check_quantum);
+    if (!force_check) {
+        return;
+    }
+    t_slow_accum_bytes = 0;
+
+    if (collecting_.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    const std::size_t cur_bytes = allocator_.bytes_allocated();
+    if (cur_bytes == 0) {
+        return;
+    }
+    const std::uint64_t cur_total = allocator_.total_bytes_allocated();
+    const std::uint64_t last_total = last_gc_total_alloc_bytes_.load(std::memory_order_relaxed);
+    const std::uint64_t alloc_delta = cur_total >= last_total ? (cur_total - last_total) : 0ULL;
+    const std::uint64_t cached_rss = cached_rss_bytes_.load(std::memory_order_relaxed);
+
+    const std::uint64_t now = now_us();
+    const std::uint64_t last_end = last_gc_end_us_.load(std::memory_order_relaxed);
+    const std::uint64_t elapsed_us = now >= last_end ? (now - last_end) : 0ULL;
+    const std::uint64_t cooldown_us = min_gc_interval_us_.load(std::memory_order_relaxed);
+
+    bool should_trigger = false;
+    GcTriggerCause cause = GcTriggerCause::HeapThreshold;
+
+    if (pressure == MemoryPressureLevel::Critical) {
+        // Bypass configured cooldown under Critical pressure (2 ms anti-spin floor).
+        if (elapsed_us >= 2000ULL) {
+            should_trigger = true;
+            cause = GcTriggerCause::OsMemoryPressure;
+        }
+    } else if (soft_trig > 0 && (cur_bytes >= soft_trig || cached_rss >= soft_trig)) {
+        // Soft memory limit overrides normal cooldown (1 ms anti-spin floor).
+        if (elapsed_us >= cooldown_us || elapsed_us >= 1000ULL) {
+            should_trigger = true;
+            cause = GcTriggerCause::SoftMemoryLimit;
+        }
+    } else if (next_trig > 0 && cur_bytes >= (next_trig <= (~std::size_t{0} / 2u) ? next_trig * 2u : ~std::size_t{0})) {
+        // Runaway allocation burst (>= 2x target) overrides normal cooldown (1 ms floor).
+        if (elapsed_us >= cooldown_us || elapsed_us >= 1000ULL) {
+            should_trigger = true;
+            cause = GcTriggerCause::HeapThreshold;
+        }
+    } else if (elapsed_us >= cooldown_us) {
+        if (pressure == MemoryPressureLevel::Warning) {
+            should_trigger = true;
+            cause = GcTriggerCause::OsMemoryPressure;
+        } else if (alloc_trig > 0 && alloc_delta >= alloc_trig) {
+            should_trigger = true;
+            cause = GcTriggerCause::AllocRate;
+        } else if (next_trig > 0 && cur_bytes >= next_trig) {
+            should_trigger = true;
+            cause = GcTriggerCause::HeapThreshold;
+        }
+    }
+
+    if (!should_trigger) {
+        return;
+    }
+
+    if (mode == AutoCollectMode::Async) {
+        if (collect_async_with_cause(cause)) {
+            auto_trigger_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        auto_trigger_count_.fetch_add(1, std::memory_order_relaxed);
+        (void)collect_with_cause(cause);
+    }
+}
+
+void Collector::update_watcher_thread() noexcept {
+    const bool need_watcher =
+        enable_os_memory_pressure_.load(std::memory_order_relaxed) ||
+        max_gc_interval_us_.load(std::memory_order_relaxed) > 0;
+
+    std::lock_guard<std::mutex> life_lock(watcher_lifecycle_mutex_);
+    if (need_watcher) {
+        if (!watcher_running_) {
+            {
+                std::lock_guard<std::mutex> lock(watcher_mutex_);
+                watcher_stop_ = false;
+            }
+            try {
+                watcher_thread_ = std::thread([this]() noexcept { watcher_loop(); });
+                watcher_running_ = true;
+            } catch (...) {
+                watcher_running_ = false;
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(watcher_mutex_);
+            }
+            watcher_cv_.notify_all();
+        }
+    } else if (watcher_running_) {
+        {
+            std::lock_guard<std::mutex> lock(watcher_mutex_);
+            watcher_stop_ = true;
+        }
+        watcher_cv_.notify_all();
+        if (watcher_thread_.joinable()) {
+            watcher_thread_.join();
+        }
+        watcher_running_ = false;
+    }
+}
+
+void Collector::stop_watcher_thread() noexcept {
+    std::lock_guard<std::mutex> life_lock(watcher_lifecycle_mutex_);
+    if (!watcher_running_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(watcher_mutex_);
+        watcher_stop_ = true;
+    }
+    watcher_cv_.notify_all();
+    if (watcher_thread_.joinable()) {
+        watcher_thread_.join();
+    }
+    watcher_running_ = false;
+}
+
+void Collector::watcher_loop() noexcept {
+    for (;;) {
+        std::uint32_t poll_ms = memory_pressure_poll_ms_.load(std::memory_order_relaxed);
+        const std::uint64_t max_int_us = max_gc_interval_us_.load(std::memory_order_relaxed);
+        if (max_int_us > 0) {
+            const std::uint64_t max_int_ms = std::max<std::uint64_t>(1ULL, max_int_us / 1000ULL);
+            if (!enable_os_memory_pressure_.load(std::memory_order_relaxed) ||
+                max_int_ms < poll_ms) {
+                poll_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(max_int_ms, 60'000ULL));
+            }
+        }
+        if (poll_ms == 0) {
+            poll_ms = 250;
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(watcher_mutex_);
+            watcher_cv_.wait_for(lock, std::chrono::milliseconds(poll_ms),
+                                 [this]() noexcept { return watcher_stop_; });
+            if (watcher_stop_) {
+                return;
+            }
+        }
+
+        const bool poll_os = enable_os_memory_pressure_.load(std::memory_order_relaxed);
+        MemoryPressureLevel prev_level =
+            static_cast<MemoryPressureLevel>(os_pressure_level_.load(std::memory_order_relaxed));
+        if (poll_os) {
+            MemoryPressureThresholds t{};
+            t.warning_avail_percent = pressure_warning_avail_percent_.load(std::memory_order_relaxed);
+            t.critical_avail_percent = pressure_critical_avail_percent_.load(std::memory_order_relaxed);
+            const MemoryPressureSnapshot snap = query_os_memory_pressure(t);
+            if (snap.valid) {
+                cached_rss_bytes_.store(snap.process_rss_bytes, std::memory_order_relaxed);
+                os_pressure_level_.store(static_cast<std::uint8_t>(snap.level),
+                                         std::memory_order_relaxed);
+                if (snap.level != prev_level) {
+                    refresh_pacing_target();
+                }
+            }
+        }
+
+        if (collecting_.load(std::memory_order_relaxed)) {
+            continue;
+        }
+
+        const std::uint64_t now = now_us();
+        const std::uint64_t last_end = last_gc_end_us_.load(std::memory_order_relaxed);
+        const std::uint64_t elapsed_us = now >= last_end ? (now - last_end) : 0ULL;
+        const std::uint64_t cooldown_us = min_gc_interval_us_.load(std::memory_order_relaxed);
+        const std::size_t cur_bytes = allocator_.bytes_allocated();
+        const std::size_t soft_trig = soft_trigger_bytes_.load(std::memory_order_relaxed);
+        const std::uint64_t cached_rss = cached_rss_bytes_.load(std::memory_order_relaxed);
+        const MemoryPressureLevel eff_pressure = effective_pressure_level();
+
+        bool should_trigger = false;
+        GcTriggerCause cause = GcTriggerCause::OsMemoryPressure;
+
+        if (poll_os || sim_pressure_enabled_.load(std::memory_order_relaxed)) {
+            if (eff_pressure == MemoryPressureLevel::Critical && cur_bytes > 0 && elapsed_us >= 2000ULL) {
+                should_trigger = true;
+                cause = GcTriggerCause::OsMemoryPressure;
+            } else if (eff_pressure == MemoryPressureLevel::Warning && cur_bytes > 0 && elapsed_us >= cooldown_us) {
+                should_trigger = true;
+                cause = GcTriggerCause::OsMemoryPressure;
+            } else if (soft_trig > 0 && cached_rss >= soft_trig && cur_bytes > 0 && elapsed_us >= cooldown_us) {
+                should_trigger = true;
+                cause = GcTriggerCause::SoftMemoryLimit;
+            }
+        }
+
+        if (!should_trigger && max_int_us > 0 && elapsed_us >= max_int_us) {
+            const std::uint64_t cur_total = allocator_.total_bytes_allocated();
+            const std::uint64_t last_total = last_gc_total_alloc_bytes_.load(std::memory_order_relaxed);
+            const std::size_t last_live = last_live_bytes_.load(std::memory_order_relaxed);
+            if (cur_total > last_total || cur_bytes > last_live) {
+                should_trigger = true;
+                cause = GcTriggerCause::PeriodicTimer;
+            }
+        }
+
+        if (should_trigger) {
+            if (collect_async_with_cause(cause)) {
+                auto_trigger_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
 void* Collector::allocate(std::size_t size,
                           std::size_t alignment,
                           const TypeDescriptor* desc) noexcept {
     std::uint32_t shard = 0;
     AllocHeader* hdr = allocator_.allocate(size, alignment, desc, &shard);
-    if (hdr == nullptr) {
-        return nullptr;
+    if (hdr == nullptr) [[unlikely]] {
+        if (oom_collect_retry_.load(std::memory_order_relaxed)) {
+            try_oom_recover();
+            shard = 0;
+            hdr = allocator_.allocate(size, alignment, desc, &shard);
+        }
+        if (hdr == nullptr) {
+            return nullptr;
+        }
+    }
+    if ((shard & SlabAllocator::kAllocSlowPathFlag) != 0) [[unlikely]] {
+        if (auto_trigger_active_.load(std::memory_order_relaxed)) {
+            maybe_auto_trigger(hdr->block_size, hdr->size_class);
+        }
     }
     hdr->birth_cycle = alloc_cycle_.load(std::memory_order_relaxed);
     intake_shards_[shard & (kNumIntakeShards - 1)].stack.push(hdr);
@@ -660,10 +1108,11 @@ void Collector::unlink_locked(AllocHeader* hdr) noexcept {
 }
 
 #if !defined(_WIN32)
-Collector::ForkCycle Collector::start_fork_cycle(bool is_async) noexcept {
+Collector::ForkCycle Collector::start_fork_cycle(bool is_async, GcTriggerCause cause) noexcept {
     ForkCycle cycle{};
     cycle.start_us = now_us();
     cycle.is_async = is_async;
+    cycle.cause = cause;
 
     const std::uint16_t tenuring_threshold = logger_.tenuring_threshold();
     cycle.tenuring_threshold = tenuring_threshold;
@@ -755,6 +1204,7 @@ Collector::ForkCycle Collector::start_fork_cycle(bool is_async) noexcept {
         rec.pause.cycle_id = cid;
         rec.pause.uptime_us = uptime_us();
         rec.pause.is_async = is_async;
+        rec.pause.cause = cause;
         rec.pause.threads_snapshotted = threads_snapshotted;
         rec.pause.adopted_objects = adopted_objects;
         rec.pause.suspend_us = suspend_us;
@@ -1050,9 +1500,14 @@ CollectionStats Collector::finish_cycle_from_pipe(const ForkCycle& cycle) noexce
     }
 
     stats.total_time_us = now_us() - cycle.start_us;
+    stats.trigger_cause = cycle.cause;
+    stats.pressure_level = effective_pressure_level();
     const std::size_t allocs = allocator_.alloc_count();
     const std::size_t pend = pending_delete_count_.load(std::memory_order_acquire);
     stats.live_objects = allocs > pend ? allocs - pend : 0;
+
+    update_pacing_after_cycle(stats.heap_after_bytes, now_us());
+    stats.next_trigger_bytes = next_trigger_bytes_.load(std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1224,6 +1679,10 @@ WinSnapshot* capture_win_snapshot(AllocHeader* track_head,
 #endif  // defined(_WIN32)
 
 CollectionStats Collector::collect() {
+    return collect_with_cause(GcTriggerCause::ManualSync);
+}
+
+CollectionStats Collector::collect_with_cause(GcTriggerCause cause) {
     wait_for_collection();
 
     bool expected = false;
@@ -1235,6 +1694,8 @@ CollectionStats Collector::collect() {
 
     const std::uint64_t cycle_start_us = now_us();
     CollectionStats stats{};
+    stats.trigger_cause = cause;
+    stats.pressure_level = effective_pressure_level();
 #if defined(_WIN32)
     const std::uint16_t tenuring_threshold = logger_.tenuring_threshold();
     std::uint64_t cid = 0;
@@ -1276,6 +1737,7 @@ CollectionStats Collector::collect() {
             rec.pause.cycle_id = cid;
             rec.pause.uptime_us = uptime_us();
             rec.pause.is_async = false;
+            rec.pause.cause = cause;
             rec.pause.threads_snapshotted = threads_snapshotted;
             rec.pause.adopted_objects = adopted_objects;
             rec.pause.suspend_us = suspend_us;
@@ -1367,7 +1829,7 @@ CollectionStats Collector::collect() {
         }
     }
 #else
-    const ForkCycle cycle = start_fork_cycle(false);
+    const ForkCycle cycle = start_fork_cycle(false, cause);
     if (cycle.valid) {
         stats = finish_cycle_from_pipe(cycle);
     }
@@ -1379,6 +1841,10 @@ CollectionStats Collector::collect() {
     stats.delete_time_us = delete_us;
     stats.total_time_us = now_us() - cycle_start_us;
     stats.live_objects = allocator_.alloc_count();
+    stats.trigger_cause = cause;
+    stats.pressure_level = effective_pressure_level();
+    update_pacing_after_cycle(stats.heap_after_bytes, now_us());
+    stats.next_trigger_bytes = next_trigger_bytes_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         last_stats_ = stats;
@@ -1402,6 +1868,10 @@ CollectionStats Collector::collect() {
 }
 
 bool Collector::collect_async() {
+    return collect_async_with_cause(GcTriggerCause::ManualAsync);
+}
+
+bool Collector::collect_async_with_cause(GcTriggerCause cause) {
     std::lock_guard<std::mutex> reaper_lock(reaper_mutex_);
     if (reaper_thread_.joinable()) {
         if (collecting_.load(std::memory_order_acquire)) {
@@ -1463,6 +1933,7 @@ bool Collector::collect_async() {
         rec.pause.cycle_id = cid;
         rec.pause.uptime_us = uptime_us();
         rec.pause.is_async = true;
+        rec.pause.cause = cause;
         rec.pause.threads_snapshotted = threads_snapshotted;
         rec.pause.adopted_objects = adopted_objects;
         rec.pause.suspend_us = suspend_us;
@@ -1473,10 +1944,12 @@ bool Collector::collect_async() {
 
     reaper_thread_ = std::thread([this, snap, cid, suspend_us, snap_us,
                                   threads_snapshotted, adopted_objects,
-                                  tenuring_threshold]() noexcept {
+                                  tenuring_threshold, cause]() noexcept {
         const std::uint64_t trace_start = now_us();
         CollectionStats stats{};
         stats.cycle_id = cid;
+        stats.trigger_cause = cause;
+        stats.pressure_level = effective_pressure_level();
         stats.child_pid = current_process_id();
         stats.suspend_us = suspend_us;
         stats.fork_us = snap_us;
@@ -1536,6 +2009,8 @@ bool Collector::collect_async() {
         const std::size_t allocs = allocator_.alloc_count();
         const std::size_t pend = pending_delete_count_.load(std::memory_order_acquire);
         stats.live_objects = allocs > pend ? allocs - pend : 0;
+        update_pacing_after_cycle(stats.heap_after_bytes, now_us());
+        stats.next_trigger_bytes = next_trigger_bytes_.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(stats_mutex_);
             last_stats_ = stats;
@@ -1566,7 +2041,7 @@ bool Collector::collect_async() {
     });
     return true;
 #else
-    const ForkCycle cycle = start_fork_cycle(true);
+    const ForkCycle cycle = start_fork_cycle(true, cause);
     if (!cycle.valid) {
         collecting_.store(false, std::memory_order_release);
         return false;
@@ -1889,11 +2364,31 @@ void Collector::destroy_and_deallocate_batch(AllocHeader** headers,
 }
 
 std::size_t Collector::process_deletes() noexcept {
-    return process_deletes_impl(true, nullptr);
+    return process_deletes_impl(true, nullptr, 0);
 }
 
-std::size_t Collector::process_deletes_impl(bool emit_log, std::uint64_t* out_delete_us) noexcept {
-    AllocHeader* list = pending_deletes_.take_all();
+std::size_t Collector::process_deletes_bounded(std::size_t max_count) noexcept {
+    return process_deletes_impl(true, nullptr, max_count);
+}
+
+std::size_t Collector::process_deletes_impl(bool emit_log,
+                                            std::uint64_t* out_delete_us,
+                                            std::size_t max_count) noexcept {
+    AllocHeader* list = nullptr;
+    const bool bounded = (max_count > 0 &&
+                          max_count < pending_delete_count_.load(std::memory_order_acquire));
+    if (!bounded) {
+        list = pending_deletes_.take_all();
+    } else {
+        for (std::size_t i = 0; i < max_count; ++i) {
+            AllocHeader* hdr = pending_deletes_.pop();
+            if (hdr == nullptr) {
+                break;
+            }
+            hdr->delete_next = list;
+            list = hdr;
+        }
+    }
     if (list == nullptr) {
         if (out_delete_us != nullptr) {
             *out_delete_us = 0;
@@ -2120,6 +2615,7 @@ std::size_t Collector::drain_all_impl(bool is_exit) noexcept {
         }
     }
 
+    update_pacing_after_cycle(0, now_us());
     collecting_.store(false, std::memory_order_release);
     return total_drained;
 }

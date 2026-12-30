@@ -1167,6 +1167,357 @@ MixedWorkloadResult bench_mixed_size_workload(gruagach::Collector& gc) {
     };
 }
 
+struct AutoFastPathResult {
+    std::string label;
+    double ns_per_op = 0.0;
+    double ops_per_sec = 0.0;
+};
+
+struct AutoSweepResult {
+    std::string label;
+    std::uint64_t total_ops = 0;
+    double wall_ms = 0.0;
+    double ops_per_sec = 0.0;
+    double peak_heap_mb = 0.0;
+    std::uint64_t cycles = 0;
+    double stw_p50_us = 0.0;
+    double stw_max_us = 0.0;
+    std::uint64_t bytes_reclaimed = 0;
+};
+
+struct AutoMtResult {
+    int threads = 0;
+    std::uint64_t total_ops = 0;
+    double wall_ms = 0.0;
+    double ops_per_sec = 0.0;
+    double peak_heap_mb = 0.0;
+    std::uint64_t cycles = 0;
+};
+
+struct ChurnObj {
+    std::uint64_t payload[8]{};
+    GC_PTR(ChurnObj) next = nullptr;
+    explicit ChurnObj(std::uint64_t v = 0) { payload[0] = v; }
+};
+
+struct ChurnMedObj {
+    std::uint64_t payload[48]{};  // ~384B payload -> 512B block
+    GC_PTR(ChurnMedObj) next = nullptr;
+    explicit ChurnMedObj(std::uint64_t v = 0) { payload[0] = v; }
+};
+
+gruagach::CollectorConfig make_manual_bench_cfg() {
+    gruagach::CollectorConfig cfg{};
+    cfg.drain_on_exit = true;
+    cfg.ordered_destruction = true;
+    cfg.auto_mode = gruagach::AutoCollectMode::Disabled;
+    cfg.auto_collect_threshold_bytes = 0;
+    cfg.enable_os_memory_pressure = false;
+    cfg.max_gc_interval_ms = 0;
+    cfg.log.level = gruagach::GcLogLevel::Off;
+    return cfg;
+}
+
+std::vector<AutoFastPathResult> bench_auto_fast_path(gruagach::Collector& gc) {
+    constexpr std::size_t kCount = 50000;
+    constexpr int kRounds = 5;
+
+    auto measure = [&](const std::string& label, const gruagach::CollectorConfig& cfg) {
+        gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+        gc.configure(cfg);
+        gc.wait_for_collection();
+        gc.drain_all();
+
+        std::vector<double> ns_samples;
+        ns_samples.reserve(kRounds);
+        for (int r = 0; r < kRounds; ++r) {
+            std::vector<SmallObj*> ptrs;
+            ptrs.reserve(kCount);
+            const auto t0 = Clock::now();
+            for (std::size_t i = 0; i < kCount; ++i) {
+                ptrs.push_back(GC_NEW(SmallObj, i));
+            }
+            const auto t1 = Clock::now();
+            do_not_optimize(ptrs.data());
+            const double ms = elapsed_ms(t0, t1);
+            ns_samples.push_back((ms * 1'000'000.0) / static_cast<double>(kCount));
+            ptrs.clear();
+            gc.wait_for_collection();
+            gc.drain_all();
+        }
+        const double ns = percentile(ns_samples, 0.50);
+        return AutoFastPathResult{
+            .label = label,
+            .ns_per_op = ns,
+            .ops_per_sec = 1'000'000'000.0 / ns,
+        };
+    };
+
+    std::vector<AutoFastPathResult> out;
+    out.push_back(measure("Manual (Disabled)", make_manual_bench_cfg()));
+
+    auto cfg_async = make_manual_bench_cfg();
+    cfg_async.auto_mode = gruagach::AutoCollectMode::Async;
+    cfg_async.min_heap_bytes = 64 * 1024 * 1024;  // Isolate pure fast-path overhead
+    cfg_async.heap_growth_percent = 100;
+    out.push_back(measure("Auto Async (GOGC=100)", cfg_async));
+
+    auto cfg_os = cfg_async;
+    cfg_os.enable_os_memory_pressure = true;
+    cfg_os.memory_pressure_poll_ms = 250;
+    out.push_back(measure("Auto Async + OS Press", cfg_os));
+
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+    return out;
+}
+
+AutoSweepResult run_auto_sweep_case(gruagach::Collector& gc,
+                                    const std::string& label,
+                                    gruagach::CollectorConfig cfg,
+                                    bool sim_pressure,
+                                    gruagach::MemoryPressureLevel pressure_level) {
+    constexpr std::size_t kTotalAllocs = 200'000;
+    constexpr std::size_t kWindow = 4'000;  // Keeps ~20% live across sliding ring (approx ~1.2 MB live)
+
+    gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    gc.configure(cfg);
+    if (sim_pressure) {
+        gc.simulate_memory_pressure(pressure_level, true);
+    }
+
+    const std::uint64_t base_triggers = gc.auto_trigger_count();
+    const std::uint64_t base_cycle = gc.cycle_count();
+    std::size_t peak_bytes = 0;
+    std::vector<double> stw_samples;
+    std::uint64_t reclaimed = 0;
+    std::uint64_t last_seen_cycle = base_cycle;
+
+    // Sliding window keeps objects reachable from the stack/heap vector without GcRoot overhead.
+    std::vector<void*> window(kWindow, nullptr);
+
+    const auto t0 = Clock::now();
+    for (std::size_t i = 0; i < kTotalAllocs; ++i) {
+        void* p = nullptr;
+        if ((i & 3u) == 0u) {
+            p = GC_NEW(ChurnMedObj, i);
+        } else {
+            p = GC_NEW(ChurnObj, i);
+        }
+        window[i % kWindow] = p;
+        if ((i & 1023u) == 0u) {
+            const std::size_t cur = gc.bytes_allocated();
+            if (cur > peak_bytes) {
+                peak_bytes = cur;
+            }
+            const std::uint64_t c = gc.cycle_count();
+            if (c > last_seen_cycle) {
+                const auto st = gc.last_stats();
+                stw_samples.push_back(static_cast<double>(st.stw_pause_us));
+                reclaimed += st.bytes_reclaimed;
+                last_seen_cycle = c;
+            }
+        }
+    }
+    const auto t1 = Clock::now();
+
+    window.clear();
+    gc.wait_for_collection();
+    const std::uint64_t end_cycle = gc.cycle_count();
+    const std::uint64_t triggers = gc.auto_trigger_count() - base_triggers;
+    const std::size_t end_bytes = gc.bytes_allocated();
+    if (end_bytes > peak_bytes) {
+        peak_bytes = end_bytes;
+    }
+    if (end_cycle > last_seen_cycle) {
+        const auto st = gc.last_stats();
+        stw_samples.push_back(static_cast<double>(st.stw_pause_us));
+        reclaimed += st.bytes_reclaimed;
+    }
+
+    const double wall_ms = elapsed_ms(t0, t1);
+    gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    return AutoSweepResult{
+        .label = label,
+        .total_ops = kTotalAllocs,
+        .wall_ms = wall_ms,
+        .ops_per_sec = static_cast<double>(kTotalAllocs) / (wall_ms / 1000.0),
+        .peak_heap_mb = static_cast<double>(peak_bytes) / (1024.0 * 1024.0),
+        .cycles = triggers,
+        .stw_p50_us = percentile(stw_samples, 0.50),
+        .stw_max_us = percentile(stw_samples, 1.00),
+        .bytes_reclaimed = reclaimed,
+    };
+}
+
+std::vector<AutoSweepResult> bench_auto_parameter_sweep(gruagach::Collector& gc) {
+    std::vector<AutoSweepResult> out;
+    auto base = [&]() {
+        auto c = make_manual_bench_cfg();
+        c.auto_mode = gruagach::AutoCollectMode::Async;
+        c.auto_delete_policy = gruagach::AutoDeletePolicy::OnTrigger;
+        c.min_heap_bytes = 2 * 1024 * 1024;
+        c.heap_growth_percent = 100;
+        c.min_gc_interval_ms = 0;
+        return c;
+    };
+
+    // GOGC growth percent sweep
+    for (std::uint32_t g : {25u, 50u, 100u, 200u, 400u}) {
+        auto c = base();
+        c.heap_growth_percent = g;
+        out.push_back(run_auto_sweep_case(gc, "GOGC=" + std::to_string(g) + "%", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    // Min heap floor sweep
+    for (std::size_t mh : {512 * 1024ULL, 2 * 1024 * 1024ULL, 8 * 1024 * 1024ULL}) {
+        auto c = base();
+        c.min_heap_bytes = mh;
+        out.push_back(run_auto_sweep_case(gc, "min_heap=" + std::to_string(mh / 1024) + "K", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    // Mode: Sync vs Async
+    {
+        auto c = base();
+        c.auto_mode = gruagach::AutoCollectMode::Sync;
+        out.push_back(run_auto_sweep_case(gc, "mode=Sync (GOGC=100)", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    // Delete policy sweep
+    {
+        auto c = base();
+        c.auto_delete_policy = gruagach::AutoDeletePolicy::BoundedOnTrigger;
+        c.max_deletes_per_trigger = 64;
+        out.push_back(run_auto_sweep_case(gc, "del=Bounded(64)", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    {
+        auto c = base();
+        c.auto_delete_policy = gruagach::AutoDeletePolicy::BoundedOnTrigger;
+        c.max_deletes_per_trigger = 256;
+        out.push_back(run_auto_sweep_case(gc, "del=Bounded(256)", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    {
+        auto c = base();
+        c.auto_delete_policy = gruagach::AutoDeletePolicy::Explicit;
+        out.push_back(run_auto_sweep_case(gc, "del=Explicit", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    // Soft memory limit sweep
+    {
+        auto c = base();
+        c.soft_memory_limit_bytes = 4 * 1024 * 1024;
+        c.soft_limit_trigger_percent = 85;
+        out.push_back(run_auto_sweep_case(gc, "soft=4M(85%)", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    {
+        auto c = base();
+        c.soft_memory_limit_bytes = 2 * 1024 * 1024;
+        c.soft_limit_trigger_percent = 75;
+        out.push_back(run_auto_sweep_case(gc, "soft=2M(75%)", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    // Cooldown interval sweep (with runaway-burst 2x override active)
+    for (std::uint32_t cd : {0u, 2u, 5u, 25u}) {
+        auto c = base();
+        c.min_gc_interval_ms = cd;
+        out.push_back(run_auto_sweep_case(gc, "cooldown=" + std::to_string(cd) + "ms", c, false,
+                                          gruagach::MemoryPressureLevel::Normal));
+    }
+    // Simulated OS memory pressure sweep
+    out.push_back(run_auto_sweep_case(gc, "pressure=Warning", base(), true,
+                                      gruagach::MemoryPressureLevel::Warning));
+    out.push_back(run_auto_sweep_case(gc, "pressure=Critical", base(), true,
+                                      gruagach::MemoryPressureLevel::Critical));
+    return out;
+}
+
+AutoMtResult bench_auto_mt_churn(gruagach::Collector& gc, int threads) {
+    constexpr std::size_t kPerThread = 100'000;
+    gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    auto cfg = make_manual_bench_cfg();
+    cfg.auto_mode = gruagach::AutoCollectMode::Async;
+    cfg.auto_delete_policy = gruagach::AutoDeletePolicy::BoundedOnTrigger;
+    cfg.max_deletes_per_trigger = 256;
+    cfg.min_heap_bytes = 2 * 1024 * 1024;
+    cfg.heap_growth_percent = 100;
+    cfg.min_gc_interval_ms = 2;
+    cfg.enable_os_memory_pressure = true;
+    cfg.memory_pressure_poll_ms = 250;
+    gc.configure(cfg);
+
+    const std::uint64_t base_triggers = gc.auto_trigger_count();
+    std::atomic<std::size_t> peak_bytes{0};
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(threads));
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&gc, &peak_bytes, &ready, &go, t]() {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            for (std::size_t i = 0; i < kPerThread; ++i) {
+                auto* a = GC_NEW(ChurnObj, static_cast<std::uint64_t>(t * 1000000 + i));
+                if ((i & 15u) == 0u) {
+                    auto* b = GC_NEW(ChurnObj, i);
+                    a->next = b;
+                    b->next = a;
+                }
+                if ((i & 1023u) == 0u) {
+                    const std::size_t cur = gc.bytes_allocated();
+                    std::size_t prev = peak_bytes.load(std::memory_order_relaxed);
+                    while (cur > prev && !peak_bytes.compare_exchange_weak(
+                                             prev, cur, std::memory_order_relaxed)) {
+                    }
+                }
+            }
+        });
+    }
+
+    while (ready.load(std::memory_order_acquire) < threads) {
+    }
+    const auto t0 = Clock::now();
+    go.store(true, std::memory_order_release);
+    for (auto& w : workers) {
+        w.join();
+    }
+    const auto t1 = Clock::now();
+    gc.wait_for_collection();
+    const std::uint64_t triggers = gc.auto_trigger_count() - base_triggers;
+    const double wall_ms = elapsed_ms(t0, t1);
+    const std::uint64_t total_ops = static_cast<std::uint64_t>(threads) * kPerThread;
+
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    return AutoMtResult{
+        .threads = threads,
+        .total_ops = total_ops,
+        .wall_ms = wall_ms,
+        .ops_per_sec = static_cast<double>(total_ops) / (wall_ms / 1000.0),
+        .peak_heap_mb = static_cast<double>(peak_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+        .cycles = triggers,
+    };
+}
+
 void write_json(const std::string& path,
                 const std::vector<AllocResult>& small_alloc,
                 const std::vector<AllocResult>& large_alloc,
@@ -1178,7 +1529,10 @@ void write_json(const std::string& path,
                 const CyclicResult& cyclic,
                 const std::vector<StackRealisticResult>& stack_realistic,
                 const std::vector<TlabBurstResult>& tlab_burst,
-                const MixedWorkloadResult& mixed) {
+                const MixedWorkloadResult& mixed,
+                const std::vector<AutoFastPathResult>& auto_fp,
+                const std::vector<AutoSweepResult>& auto_sweep,
+                const AutoMtResult& auto_mt) {
     std::ofstream out(path);
     if (!out) {
         std::fprintf(stderr, "ERROR: Failed to open JSON output path: %s\n", path.c_str());
@@ -1341,6 +1695,41 @@ void write_json(const std::string& path,
     out << "    \"total_ms\": " << mixed.total_ms << ",\n";
     out << "    \"stw_p50_us\": " << mixed.stw_p50_us << ",\n";
     out << "    \"bytes_reclaimed\": " << mixed.bytes_reclaimed << "\n";
+    out << "  },\n";
+
+    out << "  \"auto_fast_path\": [\n";
+    for (std::size_t i = 0; i < auto_fp.size(); ++i) {
+        const auto& r = auto_fp[i];
+        out << "    {\"label\": \"" << r.label
+            << "\", \"ns_per_op\": " << r.ns_per_op
+            << ", \"ops_per_sec\": " << r.ops_per_sec << "}"
+            << (i + 1 < auto_fp.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"auto_parameter_sweep\": [\n";
+    for (std::size_t i = 0; i < auto_sweep.size(); ++i) {
+        const auto& r = auto_sweep[i];
+        out << "    {\"label\": \"" << r.label
+            << "\", \"total_ops\": " << r.total_ops
+            << ", \"wall_ms\": " << r.wall_ms
+            << ", \"ops_per_sec\": " << r.ops_per_sec
+            << ", \"peak_heap_mb\": " << r.peak_heap_mb
+            << ", \"cycles\": " << r.cycles
+            << ", \"stw_p50_us\": " << r.stw_p50_us
+            << ", \"stw_max_us\": " << r.stw_max_us
+            << ", \"bytes_reclaimed\": " << r.bytes_reclaimed << "}"
+            << (i + 1 < auto_sweep.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"auto_mt_churn\": {\n";
+    out << "    \"threads\": " << auto_mt.threads << ",\n";
+    out << "    \"total_ops\": " << auto_mt.total_ops << ",\n";
+    out << "    \"wall_ms\": " << auto_mt.wall_ms << ",\n";
+    out << "    \"ops_per_sec\": " << auto_mt.ops_per_sec << ",\n";
+    out << "    \"peak_heap_mb\": " << auto_mt.peak_heap_mb << ",\n";
+    out << "    \"cycles\": " << auto_mt.cycles << "\n";
     out << "  }\n";
     out << "}\n";
 }
@@ -1455,10 +1844,34 @@ int main(int argc, char** argv) {
                 mixed.stw_p50_us, mixed.delete_dispatch_ms,
                 mixed.total_ms, mixed.bytes_reclaimed);
 
+    const auto auto_fp = bench_auto_fast_path(gc);
+    std::printf("\n[11] Auto-GC Fast-Path Overhead (50,000 x 64B, median of 5):\n");
+    for (const auto& r : auto_fp) {
+        std::printf("  %-24s %6.2f ns/op (%10.0f ops/s)\n",
+                    r.label.c_str(), r.ns_per_op, r.ops_per_sec);
+    }
+
+    const auto auto_sweep = bench_auto_parameter_sweep(gc);
+    std::printf("\n[12] Iterative GC Parameter Sweep (200,000 mixed 64B/384B, 4K sliding window):\n");
+    for (const auto& r : auto_sweep) {
+        std::printf("  %-22s %6.2f ms | %10.0f/s | peak=%5.2f MB | cycles=%3llu | stw p50=%5.1f us max=%6.1f us | recl=%.1f MB\n",
+                    r.label.c_str(), r.wall_ms, r.ops_per_sec, r.peak_heap_mb,
+                    static_cast<unsigned long long>(r.cycles),
+                    r.stw_p50_us, r.stw_max_us,
+                    static_cast<double>(r.bytes_reclaimed) / (1024.0 * 1024.0));
+    }
+
+    const auto auto_mt = bench_auto_mt_churn(gc, 4);
+    std::printf("\n[13] Multithreaded Auto-GC Churn (4T x 100,000, Async + Bounded(256) + OS Pressure):\n");
+    std::printf("  wall=%6.2f ms | %10.0f ops/s | peak=%5.2f MB | cycles=%llu\n",
+                auto_mt.wall_ms, auto_mt.ops_per_sec, auto_mt.peak_heap_mb,
+                static_cast<unsigned long long>(auto_mt.cycles));
+
     if (!json_path.empty()) {
         write_json(json_path, small_alloc, large_alloc, stack1, stack4,
                    heap_scale, sync_async, mt_scale, cyclic,
-                   stack_realistic, tlab_burst, mixed);
+                   stack_realistic, tlab_burst, mixed,
+                   auto_fp, auto_sweep, auto_mt);
         std::printf("\nWrote benchmark JSON to %s\n", json_path.c_str());
     }
     return 0;
