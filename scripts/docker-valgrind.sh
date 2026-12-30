@@ -60,6 +60,15 @@ exec docker run --rm \
                 "/tmp/gruagach-valgrind-build/$t"
         done
 
+        echo "--- valgrind: test_gc_pathological --drain-only ---"
+        valgrind \
+            --leak-check=full \
+            --show-leak-kinds=all \
+            --errors-for-leak-kinds=all \
+            --track-origins=yes \
+            --error-exitcode=1 \
+            /tmp/gruagach-valgrind-build/test_gc_pathological --drain-only
+
         echo "--- valgrind: test_gc_exit_drain (GRUAGACH_GC_LOG=trace) ---"
         GRUAGACH_GC_LOG=trace valgrind \
             --leak-check=full \
@@ -75,7 +84,7 @@ exec docker run --rm \
         cat /tmp/gc_log_stderr.txt
 
         echo ""
-        echo "=== 2. AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer (ALL 14 test suites + demo) ==="
+        echo "=== 2. AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer (ALL test suites + demo) ==="
         cmake -S /workspace -B /tmp/gruagach-asan-build -G Ninja \
             -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_BUILD_TYPE=Debug \
@@ -90,7 +99,7 @@ exec docker run --rm \
             /tmp/gruagach-asan-build/gruagach_demo
 
         echo ""
-        echo "=== 3. LeakSanitizer (ALL 14 test suites + demo) ==="
+        echo "=== 3. LeakSanitizer (ALL test suites + demo) ==="
         cmake -S /workspace -B /tmp/gruagach-lsan-build -G Ninja \
             -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_BUILD_TYPE=Debug \

@@ -27,7 +27,7 @@ In Scottish Gaelic folklore, the **Gruagach** (a cousin of the brownie) is a pro
   - `mmap`-backed `SlabAllocator` with **per-thread slab caches (TLABs)** using fast TLS (`pthread_key_t` on macOS to avoid `___emutls_get_address`; trivial POD `thread_local*` on Linux; `TlsAlloc`/`FlsAlloc` on Windows), **exclusive per-thread stat slots** (`DirectStatSlot`, including `total_alloc_bytes` inside the existing 64-byte cache line with zero RMW atomics on fast-path alloc/free), **16 sharded `intake_shards_`** (eliminating single-head CAS contention), a zero-overhead slow-path trigger flag (`kAllocSlowPathFlag`), **separate leaf (`noscan`) small slab pools** (`kTotalSmallClasses = 16`, skipping BFS/card-table scans and `MEM_WRITE_WATCH`), **adaptive huge-page slabs** (`256 KB -> 512 KB -> 1 MB -> 2 MB` with Linux `MADV_HUGEPAGE` on `>= 2 MB`), central batch-transfer `TreiberStack` lists (`batch_next`), automatic flush on thread exit and `process_deletes()`, and safe allocator-slot rebinding across multiple instances.
 - **Quick Thread Snapshots & Forked Tracing (`include/gruagach/thread_snapshot.hpp`, `src/collector.cpp`)**:
   - **macOS**: resolves `libpthread` stack bounds *before* calling `thread_suspend`, snapshots thread register states via `thread_get_state` (and `setjmp` for the calling thread with `self_sp_floor` above `run_child_collector`), detaches all 16 `intake_shards_`, calls Darwin `__fork()` directly (bypassing `libSystem_atfork_prepare` / `_malloc_fork_prepare` deadlocks with `thread_suspend`), and immediately calls `thread_resume()`. Tail pages of leaf blocks `>= 64 KB` are marked `VM_INHERIT_NONE` to skip CoW copying.
-  - **Linux**: installs an async-signal-safe `SIGRTMIN + 1` handler that records `ucontext_t` registers and parks peer threads on a private futex, enumerates TIDs lock-free via `SYS_getdents64` on `/proc/self/task` (two-pass to catch mid-spawn threads), uses a **lock-free 512-slot `LinuxStackCacheSlot` registry** (`pthread_getattr_np` + `pthread_attr_getstack`) so `resolve_all_stack_vmas()` skips `/proc/self/maps` on cache hit, discovers writable `PT_LOAD` segments via `dl_iterate_phdr`, marks tail pages of leaf blocks `>= 64 KB` with `MADV_DONTFORK`, forks using raw `SYS_clone` (bypassing glibc `pthread_atfork`/`malloc` locks), and immediately wakes all peers via `FUTEX_WAKE_PRIVATE`.
+  - **Linux**: installs an async-signal-safe `SIGRTMIN + 1` handler that records `ucontext_t` registers and parks peer threads on a private futex using an **epoch-guarded Dekker protocol** (`SYS_rt_tgsigqueueinfo`) with bounded 5 ms abort-and-retry (preventing deadlocks when a peer exits or creates threads with signals blocked), enumerates TIDs lock-free via `SYS_getdents64` on `/proc/self/task` (two-pass to catch mid-spawn threads), uses a **lock-free 512-slot `LinuxStackCacheSlot` registry** (`pthread_getattr_np` + `pthread_attr_getstack`) so `resolve_all_stack_vmas()` skips `/proc/self/maps` on cache hit, discovers writable `PT_LOAD` segments via `dl_iterate_phdr`, marks tail pages of leaf blocks `>= 64 KB` with `MADV_DONTFORK`, forks using raw `SYS_clone` (bypassing glibc `pthread_atfork`/`malloc` locks), and immediately wakes all peers via `FUTEX_WAKE_PRIVATE`.
   - **Windows (`x86_64-w64-mingw32`)**: uses `VirtualAlloc`/`VirtualFree`, `TlsAlloc`/`TlsGetValue` + `FlsAlloc` thread-exit cleanup, dynamically resolved **`NtGetNextThread`** from `ntdll.dll` (19.4× faster than `CreateToolhelp32Snapshot`, with fallback) + `SuspendThread` + `GetThreadContext`, PE writable-section global discovery, and **`MEM_WRITE_WATCH` two-pause concurrent marking** (`GetWriteWatch`/`ResetWriteWatch`, adaptive `win_prev_roots_cap_`/`win_prev_dyn_edges_cap_`, unwatched leaf small slabs, and async `reaper_thread_`).
   - The forked child performs strictly async-signal-safe, malloc-free tracing (single `mmap` scratch buffer + **BiBOP `O(1)` 256 KB-granule lookup + 1-bit mark bitmaps** + conservative root scan + precise reflection-driven heap graph trace) and streams unreachable `AllocHeader*` pointers over a pipe back to the parent.
   - The main process drains `pending_deletes_`, executes destructors on the main process, returns memory to the slab allocator, and flushes its TLAB back to central batch lists.
@@ -101,7 +101,7 @@ flowchart TD
 ## Build & Test (Native)
 
 ```bash
-# Direct CMake (15 unit & stress test suites + demo + benchmark)
+# Direct CMake (16 unit & stress test suites + demo + benchmark)
 cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/homebrew/bin/g++-16
 cmake --build build
 ctest --test-dir build --output-on-failure -V
@@ -162,10 +162,10 @@ Run all three Linux memory-safety checks inside Docker via [scripts/docker-valgr
 ./scripts/docker-valgrind.sh
 ```
 
-- **Valgrind Memcheck** (`--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all`): **0 bytes in 0 blocks, 0 errors** across non-forking suites, including `test_gc_exit_drain` (1,331 auto-drained objects) both silent (`2,672 allocs, 2,672 frees`) and with `GRUAGACH_GC_LOG=trace`.
-- **AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer** (`-DGRUAGACH_ENABLE_ASAN_UBSAN=ON`): **15/15 test suites + demo passed** with 0 errors and 0 leaks.
-- **Standalone LeakSanitizer** (`-DGRUAGACH_ENABLE_LSAN=ON`): **15/15 test suites + demo passed** with 0 leaks.
-- **macOS `leaks --atExit`**: **0 leaks for 0 total leaked bytes** on `test_gc_exit_drain`.
+- **Valgrind Memcheck** (`--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all`): **0 bytes in 0 blocks, 0 errors** across non-forking suites, including `test_gc_exit_drain` (1,331 auto-drained objects, silent and `GRUAGACH_GC_LOG=trace`) and `test_gc_pathological --drain-only` (4,834 allocs, 4,834 frees).
+- **AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer** (`-DGRUAGACH_ENABLE_ASAN_UBSAN=ON`): **16/16 test suites + demo passed** on Linux with 0 errors and 0 leaks.
+- **Standalone LeakSanitizer** (`-DGRUAGACH_ENABLE_LSAN=ON`): **16/16 test suites + demo passed** on Linux with 0 leaks.
+- **macOS `leaks --atExit` & ASan/UBSan**: **0 leaks for 0 total leaked bytes** on `test_gc_exit_drain` and `test_gc_pathological --drain-only`; zero ASan/UBSan errors across all 16 suites (including `test_gc_pathological` and `test_gc_generational`).
 
 ## Code Coverage
 
@@ -179,7 +179,7 @@ Coverage uses GCC `gcov` JSON v2 output and instruments forked child collector t
 ./scripts/docker-coverage.sh --min-line-cov 88 --json-out benchmarks/results/coverage-linux.json
 ```
 
-Latest unit-test coverage baseline (9-suite milestone; full test suite now has **15 suites** adding `test_gc_drain`, `test_gc_exit_drain`, `test_gc_logging`, `test_gc_destruction_order`, `test_gc_auto_trigger`, and `test_gc_generational`, passing on macOS, Linux, and Windows/Wine 11):
+Latest unit-test coverage baseline (9-suite milestone; full test suite now has **16 suites** adding `test_gc_drain`, `test_gc_exit_drain`, `test_gc_logging`, `test_gc_destruction_order`, `test_gc_auto_trigger`, `test_gc_generational`, and `test_gc_pathological`, passing on macOS, Linux, and Windows/Wine 11):
 - **macOS (`Darwin arm64`)**: **92.0%** line coverage (`1045/1136`), **72.2%** branch, **86.8%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.8%, `new_operator.hpp`: 91.5%).
 - **Linux (`Linux aarch64`)**: **92.1%** line coverage (`1153/1252`), **72.0%** branch, **87.4%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.5%, `new_operator.hpp`: 91.5%).
 - **Windows (`x86_64-w64-mingw32`, Wine 11)**: **95.6%** line coverage (`1096/1146`), **76.2%** branch, **89.0%** function (`collector.cpp`: 95.7%, `allocator.cpp`: 95.6%, `thread_snapshot.cpp`: 93.3%).

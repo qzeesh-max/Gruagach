@@ -112,11 +112,46 @@ int linux_suspend_signal() noexcept {
 std::atomic<SnapshotSession*> g_linux_session{nullptr};
 std::atomic<std::size_t> g_linux_slot{0};
 std::atomic<std::size_t> g_linux_acked{0};
-std::atomic<std::uint32_t> g_linux_resume{0};
-std::atomic<std::size_t> g_linux_resumed{0};
+std::atomic<std::uint32_t> g_linux_epoch_counter{0};
+std::atomic<std::uint32_t> g_linux_active_epoch{0};
+std::atomic<std::size_t> g_linux_active_handlers{0};
 std::once_flag g_linux_handler_once;
 
-void linux_suspend_handler(int, siginfo_t*, void* raw_ucontext) noexcept {
+long send_linux_suspend_signal(pid_t pid,
+                               uid_t uid,
+                               pid_t tid,
+                               int sig,
+                               std::uint32_t epoch) noexcept {
+    siginfo_t si{};
+    si.si_signo = sig;
+    si.si_code = SI_QUEUE;
+    si.si_pid = pid;
+    si.si_uid = uid;
+    si.si_value.sival_int = static_cast<int>(epoch);
+    return syscall(SYS_rt_tgsigqueueinfo, pid, tid, sig, &si);
+}
+
+void release_linux_threads() noexcept {
+    g_linux_active_epoch.store(0, std::memory_order_seq_cst);
+    (void)syscall(SYS_futex, &g_linux_active_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    while (g_linux_active_handlers.load(std::memory_order_seq_cst) != 0) {
+        asm volatile("" ::: "memory");
+    }
+}
+
+void linux_suspend_handler(int, siginfo_t* info, void* raw_ucontext) noexcept {
+    const std::uint32_t sig_epoch =
+        (info != nullptr && info->si_code == SI_QUEUE)
+            ? static_cast<std::uint32_t>(info->si_value.sival_int)
+            : g_linux_active_epoch.load(std::memory_order_acquire);
+
+    g_linux_active_handlers.fetch_add(1, std::memory_order_seq_cst);
+    if (sig_epoch == 0 ||
+        g_linux_active_epoch.load(std::memory_order_seq_cst) != sig_epoch) {
+        g_linux_active_handlers.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+
     SnapshotSession* session = g_linux_session.load(std::memory_order_acquire);
     const std::size_t slot = g_linux_slot.fetch_add(1, std::memory_order_relaxed);
 
@@ -158,11 +193,11 @@ void linux_suspend_handler(int, siginfo_t*, void* raw_ucontext) noexcept {
 
     g_linux_acked.fetch_add(1, std::memory_order_release);
 
-    while (g_linux_resume.load(std::memory_order_acquire) == 0) {
-        (void)syscall(SYS_futex, &g_linux_resume, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+    while (g_linux_active_epoch.load(std::memory_order_acquire) == sig_epoch) {
+        (void)syscall(SYS_futex, &g_linux_active_epoch, FUTEX_WAIT_PRIVATE, sig_epoch, nullptr, nullptr, 0);
     }
 
-    g_linux_resumed.fetch_add(1, std::memory_order_release);
+    g_linux_active_handlers.fetch_sub(1, std::memory_order_release);
 }
 
 void install_linux_signal_handler() noexcept {
@@ -240,17 +275,19 @@ bool tid_already_listed(const pid_t* tids, std::size_t count, pid_t tid) noexcep
     return false;
 }
 
-void wait_for_acks(pid_t pid,
+bool wait_for_acks(pid_t pid,
                    const pid_t* tids,
                    bool* alive,
                    std::size_t tid_count,
                    std::size_t& expected_acks) noexcept {
     std::size_t spins = 0;
+    std::size_t wait_ticks = 0;
     while (g_linux_acked.load(std::memory_order_acquire) < expected_acks) {
         ++spins;
         if (spins >= 200) {
             struct timespec ts{0, 100000};  // 100 us
             nanosleep(&ts, nullptr);
+            ++wait_ticks;
             // Re-check whether any signaled thread exited before handling the signal.
             for (std::size_t i = 0; i < tid_count; ++i) {
                 if (!alive[i]) {
@@ -263,9 +300,13 @@ void wait_for_acks(pid_t pid,
                     }
                 }
             }
+            if (wait_ticks >= 50) {
+                return false;
+            }
             spins = 0;
         }
     }
+    return true;
 }
 
 bool parse_hex_value(const char*& p, const char* end, std::uintptr_t& out) noexcept {
@@ -434,13 +475,15 @@ void resolve_all_stack_vmas(ThreadSnapshot* snaps, std::size_t count) noexcept {
 
 [[gnu::noinline]] void capture_self_snapshot_linux(ThreadSnapshot& snap,
                                                    std::uintptr_t self_sp_floor) noexcept {
+    volatile std::uintptr_t floor_copy = self_sp_floor;
     std::jmp_buf jb;
     if (setjmp(jb) != 0) {
         return;
     }
     asm volatile("" : : "r"(&jb) : "memory");
 
-    snap.sp = (self_sp_floor != 0) ? self_sp_floor : reinterpret_cast<std::uintptr_t>(&jb);
+    const std::uintptr_t saved_floor = floor_copy;
+    snap.sp = (saved_floor != 0) ? saved_floor : reinterpret_cast<std::uintptr_t>(&jb);
     snap.is_self = true;
 
     constexpr std::size_t kWordBytes = sizeof(std::uint64_t);
@@ -686,47 +729,75 @@ void prepare_and_suspend(SnapshotSession& session,
     install_linux_signal_handler();
 
     const pid_t pid = getpid();
+    const uid_t uid = getuid();
     session.self_tid = static_cast<pid_t>(syscall(SYS_gettid));
     session.tid_count = 0;
     session.expected_acks = 0;
 
-    g_linux_slot.store(0, std::memory_order_relaxed);
-    g_linux_acked.store(0, std::memory_order_relaxed);
-    g_linux_resume.store(0, std::memory_order_relaxed);
-    g_linux_resumed.store(0, std::memory_order_relaxed);
-    g_linux_session.store(&session, std::memory_order_release);
-
     const int sig = linux_suspend_signal();
-    bool alive[kMaxSnapshotThreads]{};
     std::size_t expected = 0;
 
-    // Pass 1: enumerate and signal all existing peer threads.
-    session.tid_count = enumerate_peer_tids(session.self_tid, session.tids, kMaxSnapshotThreads);
-    for (std::size_t i = 0; i < session.tid_count; ++i) {
-        if (syscall(SYS_tgkill, pid, session.tids[i], sig) == 0) {
-            alive[i] = true;
-            ++expected;
+    for (std::size_t attempt = 0; attempt < 128; ++attempt) {
+        std::uint32_t epoch = g_linux_epoch_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (epoch == 0) {
+            epoch = g_linux_epoch_counter.fetch_add(1, std::memory_order_relaxed) + 1;
         }
-    }
-    wait_for_acks(pid, session.tids, alive, session.tid_count, expected);
 
-    // Pass 2: catch any thread spawned right before Pass 1 suspended its parent.
-    pid_t pass2_tids[kMaxSnapshotThreads]{};
-    const std::size_t pass2_count = enumerate_peer_tids(session.self_tid, pass2_tids, kMaxSnapshotThreads);
-    std::size_t prev_count = session.tid_count;
-    for (std::size_t i = 0; i < pass2_count && session.tid_count < kMaxSnapshotThreads; ++i) {
-        if (tid_already_listed(session.tids, prev_count, pass2_tids[i])) {
-            continue;
+        session.tid_count = 0;
+        session.expected_acks = 0;
+        g_linux_slot.store(0, std::memory_order_relaxed);
+        g_linux_acked.store(0, std::memory_order_relaxed);
+        g_linux_session.store(&session, std::memory_order_release);
+        g_linux_active_epoch.store(epoch, std::memory_order_seq_cst);
+
+        bool alive[kMaxSnapshotThreads]{};
+        expected = 0;
+
+        // Pass 1: enumerate and signal all existing peer threads.
+        session.tid_count = enumerate_peer_tids(session.self_tid, session.tids, kMaxSnapshotThreads);
+        for (std::size_t i = 0; i < session.tid_count; ++i) {
+            if (send_linux_suspend_signal(pid, uid, session.tids[i], sig, epoch) == 0) {
+                alive[i] = true;
+                ++expected;
+            }
         }
-        const std::size_t dst = session.tid_count++;
-        session.tids[dst] = pass2_tids[i];
-        if (syscall(SYS_tgkill, pid, pass2_tids[i], sig) == 0) {
-            alive[dst] = true;
-            ++expected;
+        bool ok = wait_for_acks(pid, session.tids, alive, session.tid_count, expected);
+
+        if (ok) {
+            // Pass 2: catch any thread spawned right before Pass 1 suspended its parent.
+            pid_t pass2_tids[kMaxSnapshotThreads]{};
+            const std::size_t pass2_count =
+                enumerate_peer_tids(session.self_tid, pass2_tids, kMaxSnapshotThreads);
+            const std::size_t prev_count = session.tid_count;
+            for (std::size_t i = 0; i < pass2_count && session.tid_count < kMaxSnapshotThreads; ++i) {
+                if (tid_already_listed(session.tids, prev_count, pass2_tids[i])) {
+                    continue;
+                }
+                const std::size_t dst = session.tid_count++;
+                session.tids[dst] = pass2_tids[i];
+                if (send_linux_suspend_signal(pid, uid, pass2_tids[i], sig, epoch) == 0) {
+                    alive[dst] = true;
+                    ++expected;
+                }
+            }
+            if (session.tid_count > prev_count) {
+                ok = wait_for_acks(pid, session.tids, alive, session.tid_count, expected);
+            }
         }
-    }
-    if (session.tid_count > prev_count) {
-        wait_for_acks(pid, session.tids, alive, session.tid_count, expected);
+
+        if (ok) {
+            break;
+        }
+
+        // A peer thread had SIGRTMIN+1 blocked (e.g., glibc pthread create/exit or
+        // ASan registry lock) while waiting on a lock held by an already-parked thread.
+        // Wake everyone, back off briefly, and retry with a fresh epoch so stale signals
+        // delivered later are safely ignored.
+        release_linux_threads();
+        const std::size_t backoff_us =
+            (attempt + 1) * 200u < 2000u ? (attempt + 1) * 200u : 2000u;
+        struct timespec ts{0, static_cast<long>(backoff_us * 1000u)};
+        nanosleep(&ts, nullptr);
     }
 
     session.expected_acks = expected;
@@ -915,13 +986,7 @@ void resume_and_cleanup(SnapshotSession& session) noexcept {
     }
 
 #elif defined(__linux__)
-    g_linux_resume.store(1, std::memory_order_release);
-    (void)syscall(SYS_futex, &g_linux_resume, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
-
-    while (g_linux_resumed.load(std::memory_order_acquire) < session.expected_acks) {
-        asm volatile("" ::: "memory");
-    }
-
+    release_linux_threads();
     session.expected_acks = 0;
     session.tid_count = 0;
     g_linux_session.store(nullptr, std::memory_order_release);
