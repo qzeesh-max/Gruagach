@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gruagach/export.hpp"
 #include "gruagach/reflection.hpp"
 #include "gruagach/treiber_stack.hpp"
 
@@ -60,7 +61,7 @@ struct SlabChunk {
 // Lock-free mmap-backed slab allocator with per-thread slab caches (TLABs),
 // central batch-transfer Treiber stacks, and exclusive per-thread stat slots.
 // Fast-path small allocations and frees execute zero RMW atomics and zero locks.
-class SlabAllocator {
+class GRUAGACH_API SlabAllocator {
 public:
     static constexpr std::size_t kNumSizeClasses = 8;
     // Separate zero-pointer (leaf/noscan) small slabs on all platforms so leaf

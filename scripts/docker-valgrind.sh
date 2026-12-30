@@ -78,6 +78,24 @@ exec docker run --rm \
             --error-exitcode=1 \
             /tmp/gruagach-valgrind-build/test_gc_stl_and_heap_roots --drain-only
 
+        echo "--- valgrind: test_gc_multi_tu --drain-only ---"
+        valgrind \
+            --leak-check=full \
+            --show-leak-kinds=all \
+            --errors-for-leak-kinds=all \
+            --track-origins=yes \
+            --error-exitcode=1 \
+            /tmp/gruagach-valgrind-build/test_gc_multi_tu --drain-only
+
+        echo "--- valgrind: test_gc_shared_object --drain-only ---"
+        valgrind \
+            --leak-check=full \
+            --show-leak-kinds=all \
+            --errors-for-leak-kinds=all \
+            --track-origins=yes \
+            --error-exitcode=1 \
+            /tmp/gruagach-valgrind-build/test_gc_shared_object --drain-only
+
         echo "--- valgrind: test_gc_exit_drain (GRUAGACH_GC_LOG=trace) ---"
         GRUAGACH_GC_LOG=trace valgrind \
             --leak-check=full \
@@ -106,6 +124,12 @@ exec docker run --rm \
         ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=0:abort_on_error=1 \
             UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             /tmp/gruagach-asan-build/gruagach_demo
+        ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=0:abort_on_error=1 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/gruagach-asan-build/gruagach_example_multi_tu
+        ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=0:abort_on_error=1 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/gruagach-asan-build/gruagach_example_shared_plugin
 
         echo ""
         echo "=== 3. LeakSanitizer (ALL test suites + demo) ==="
@@ -117,4 +141,6 @@ exec docker run --rm \
         cmake --build /tmp/gruagach-lsan-build
         LSAN_OPTIONS=detect_leaks=1 ctest --test-dir /tmp/gruagach-lsan-build --output-on-failure -V
         LSAN_OPTIONS=detect_leaks=1 /tmp/gruagach-lsan-build/gruagach_demo
+        LSAN_OPTIONS=detect_leaks=1 /tmp/gruagach-lsan-build/gruagach_example_multi_tu
+        LSAN_OPTIONS=detect_leaks=1 /tmp/gruagach-lsan-build/gruagach_example_shared_plugin
     '

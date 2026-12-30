@@ -46,6 +46,10 @@ void __gcov_dump(void);
 
 namespace gruagach {
 
+namespace detail {
+alignas(64) GRUAGACH_API std::atomic<std::uint8_t> g_card_table[kCardTableSize]{};
+}  // namespace detail
+
 std::int64_t current_process_id() noexcept {
 #if defined(_WIN32)
     return static_cast<std::int64_t>(GetCurrentProcessId());
@@ -1430,6 +1434,71 @@ void Collector::remove_root(void** slot) noexcept {
         }
         chunk = chunk->next;
     }
+}
+
+bool Collector::register_module_globals(const void* addr_in_module) noexcept {
+    if (addr_in_module == nullptr) {
+        return false;
+    }
+    MemoryRange discovered[64]{};
+    const std::size_t n = discover_module_global_ranges(addr_in_module, discovered, 64);
+    if (n == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(track_mutex_);
+    bool ok = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        const MemoryRange& r = discovered[i];
+        bool exists = false;
+        for (std::size_t g = 0; g < global_range_count_; ++g) {
+            if (global_ranges_[g].start == r.start && global_ranges_[g].end == r.end) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) {
+            continue;
+        }
+        if (global_range_count_ >= kMaxGlobalRanges) {
+            ok = false;
+            break;
+        }
+        global_ranges_[global_range_count_++] = r;
+    }
+    return ok;
+}
+
+void Collector::unregister_module_globals(const void* addr_in_module) noexcept {
+    if (addr_in_module == nullptr) {
+        return;
+    }
+    MemoryRange discovered[64]{};
+    const std::size_t n = discover_module_global_ranges(addr_in_module, discovered, 64);
+    if (n == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(track_mutex_);
+    std::size_t dst = 0;
+    for (std::size_t g = 0; g < global_range_count_; ++g) {
+        bool remove = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (global_ranges_[g].start == discovered[i].start &&
+                global_ranges_[g].end == discovered[i].end) {
+                remove = true;
+                break;
+            }
+        }
+        if (!remove) {
+            global_ranges_[dst++] = global_ranges_[g];
+        }
+    }
+    global_range_count_ = dst;
+}
+
+std::size_t Collector::refresh_global_ranges() noexcept {
+    std::lock_guard<std::mutex> lock(track_mutex_);
+    global_range_count_ = discover_global_ranges(global_ranges_, kMaxGlobalRanges);
+    return global_range_count_;
 }
 
 void Collector::track_special_locked(AllocHeader* hdr) noexcept {

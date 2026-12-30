@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gruagach/export.hpp"
+
 #include <cstdint>
 
 namespace gruagach {
@@ -26,8 +28,8 @@ struct MemoryPressureSnapshot {
 };
 
 // Queries current OS (or container cgroup) memory pressure without heap allocation.
-MemoryPressureSnapshot query_os_memory_pressure(MemoryPressureThresholds thresholds = {}) noexcept;
+GRUAGACH_API MemoryPressureSnapshot query_os_memory_pressure(MemoryPressureThresholds thresholds = {}) noexcept;
 
-const char* memory_pressure_level_name(MemoryPressureLevel level) noexcept;
+GRUAGACH_API const char* memory_pressure_level_name(MemoryPressureLevel level) noexcept;
 
 }  // namespace gruagach

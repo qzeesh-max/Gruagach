@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gruagach/export.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -59,19 +61,25 @@ struct SnapshotSession {
 // Suspends all peer threads, captures their register states and stack bounds
 // (plus the calling thread via setjmp), keeping libpthread calls outside the
 // suspended window to avoid deadlocks with thread_suspend + fork().
-void prepare_and_suspend(SnapshotSession& session,
-                         std::uintptr_t self_sp_floor = 0) noexcept;
+GRUAGACH_API void prepare_and_suspend(SnapshotSession& session,
+                                      std::uintptr_t self_sp_floor = 0) noexcept;
 
 // Resumes all suspended peer threads as quickly as possible and releases
 // kernel resources after the parent returns from fork().
-void resume_and_cleanup(SnapshotSession& session) noexcept;
+GRUAGACH_API void resume_and_cleanup(SnapshotSession& session) noexcept;
 
-// Discovers writable DATA/BSS/common ranges of the main executable image.
-std::size_t discover_global_ranges(MemoryRange* out, std::size_t max_ranges) noexcept;
+// Discovers writable DATA/BSS/common ranges of the main executable image and
+// loaded user shared objects (skipping system libs and Gruagach itself).
+GRUAGACH_API std::size_t discover_global_ranges(MemoryRange* out, std::size_t max_ranges) noexcept;
+
+// Discovers writable DATA/BSS/common ranges of the specific module containing addr_in_module.
+GRUAGACH_API std::size_t discover_module_global_ranges(const void* addr_in_module,
+                                                       MemoryRange* out,
+                                                       std::size_t max_ranges) noexcept;
 
 // Caches the calling thread's stack bounds in a lock-free registry on Linux so
 // STW snapshotting skips /proc/self/maps regardless of VMA count. No-op on other OSes.
-void register_current_thread_stack() noexcept;
-void unregister_current_thread_stack() noexcept;
+GRUAGACH_API void register_current_thread_stack() noexcept;
+GRUAGACH_API void unregister_current_thread_stack() noexcept;
 
 }  // namespace gruagach

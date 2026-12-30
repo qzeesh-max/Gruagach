@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gruagach/export.hpp"
+
 #include <atomic>
 #include <compare>
 #include <concepts>
@@ -19,7 +21,7 @@ inline constexpr std::size_t kCardShift = 9;              // 512 bytes per card
 inline constexpr std::size_t kCardTableSize = 1u << 18;   // 256 KB folded card table
 inline constexpr std::size_t kCardTableMask = kCardTableSize - 1u;
 
-alignas(64) inline std::atomic<std::uint8_t> g_card_table[kCardTableSize]{};
+extern GRUAGACH_API std::atomic<std::uint8_t> g_card_table[kCardTableSize];
 
 inline void mark_card_for_slot(const void* slot_addr) noexcept {
     const std::size_t idx =

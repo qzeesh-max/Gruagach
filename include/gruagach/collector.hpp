@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gruagach/allocator.hpp"
+#include "gruagach/export.hpp"
 #include "gruagach/gc_log.hpp"
 #include "gruagach/memory_pressure.hpp"
 #include "gruagach/reflection.hpp"
@@ -36,7 +37,7 @@ struct RootChunk {
 
 }  // namespace detail
 
-std::int64_t current_process_id() noexcept;
+GRUAGACH_API std::int64_t current_process_id() noexcept;
 
 enum class AutoCollectMode : std::uint8_t {
     Disabled = 0,
@@ -112,9 +113,9 @@ struct CollectionStats {
     std::array<std::size_t, kAgeBuckets> age_bytes{};
 };
 
-class Collector {
+class GRUAGACH_API Collector {
 public:
-    static constexpr std::size_t kMaxGlobalRanges = 16;
+    static constexpr std::size_t kMaxGlobalRanges = 256;
     static constexpr std::size_t kMaxExplicitRoots = detail::RootChunk::kSlots;
     static constexpr std::size_t kNumIntakeShards = 16;
 
@@ -206,6 +207,11 @@ public:
     void unregister_root(detail::RootSlot* handle) noexcept;
     bool add_root(void** slot) noexcept;
     void remove_root(void** slot) noexcept;
+
+    // Shared-object / plugin global root registration (call unregister before dlclose/FreeLibrary).
+    bool register_module_globals(const void* addr_in_module) noexcept;
+    void unregister_module_globals(const void* addr_in_module) noexcept;
+    std::size_t refresh_global_ranges() noexcept;
 
     std::size_t live_object_count() const noexcept {
         return allocator_.alloc_count();

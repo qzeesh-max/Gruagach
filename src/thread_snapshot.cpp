@@ -4,6 +4,7 @@
 #include <cstring>
 
 #if defined(__APPLE__)
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach/mach_vm.h>
@@ -13,6 +14,7 @@
 #include <cerrno>
 #include <climits>
 #include <ctime>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <link.h>
 #include <linux/futex.h>
@@ -494,29 +496,6 @@ void resolve_all_stack_vmas(ThreadSnapshot* snaps, std::size_t count) noexcept {
     snap.valid = true;
 }
 
-struct PhdrCallbackCtx {
-    MemoryRange* out;
-    std::size_t max_ranges;
-    std::size_t count;
-};
-
-int linux_phdr_callback(struct dl_phdr_info* info, std::size_t, void* raw_ctx) noexcept {
-    auto* ctx = static_cast<PhdrCallbackCtx*>(raw_ctx);
-    // Main executable has empty dlpi_name.
-    if (info->dlpi_name != nullptr && info->dlpi_name[0] != '\0') {
-        return 0;
-    }
-    for (ElfW(Half) i = 0; i < info->dlpi_phnum && ctx->count < ctx->max_ranges; ++i) {
-        const auto& ph = info->dlpi_phdr[i];
-        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W) != 0 && ph.p_memsz > 0) {
-            const auto start = static_cast<std::uintptr_t>(info->dlpi_addr + ph.p_vaddr);
-            const auto end = start + static_cast<std::uintptr_t>(ph.p_memsz);
-            ctx->out[ctx->count++] = MemoryRange{start, end};
-        }
-    }
-    return 1;
-}
-
 #elif defined(_WIN32)
 
 using NtGetNextThreadFn = LONG (NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
@@ -587,6 +566,217 @@ bool query_win32_stack_hi(std::uintptr_t sp, std::uintptr_t& out_hi) noexcept {
     snap.valid = (snap.stack_hi > snap.stack_lo);
 }
 
+#endif
+
+#if defined(__APPLE__) || defined(__linux__)
+bool str_starts_with(const char* s, const char* prefix) noexcept {
+    if (s == nullptr || prefix == nullptr) {
+        return false;
+    }
+    const std::size_t n = std::strlen(prefix);
+    return std::strncmp(s, prefix, n) == 0;
+}
+
+bool str_contains(const char* s, const char* needle) noexcept {
+    if (s == nullptr || needle == nullptr) {
+        return false;
+    }
+    return std::strstr(s, needle) != nullptr;
+}
+#endif
+
+#if defined(__APPLE__)
+bool is_ignored_macos_dso(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return true;
+    }
+    return str_starts_with(path, "/System/") ||
+           str_starts_with(path, "/usr/lib/") ||
+           str_starts_with(path, "/Library/Developer/") ||
+           str_starts_with(path, "/opt/homebrew/") ||
+           str_starts_with(path, "/Applications/") ||
+           str_contains(path, "libasan") ||
+           str_contains(path, "libubsan") ||
+           str_contains(path, "liblsan") ||
+           str_contains(path, "libtsan") ||
+           str_contains(path, "libstdc++") ||
+           str_contains(path, "libgcc");
+}
+
+void add_macos_header_ranges(const struct mach_header_64* header,
+                             MemoryRange* out,
+                             std::size_t max_ranges,
+                             std::size_t& count) noexcept {
+    if (header == nullptr) {
+        return;
+    }
+    add_section(header, "__DATA", "__data", out, max_ranges, count);
+    add_section(header, "__DATA", "__bss", out, max_ranges, count);
+    add_section(header, "__DATA", "__common", out, max_ranges, count);
+    add_section(header, "__DATA_DIRTY", "__data", out, max_ranges, count);
+    add_section(header, "__DATA_DIRTY", "__bss", out, max_ranges, count);
+}
+#endif
+
+#if defined(__linux__)
+bool is_ignored_linux_dso(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    return str_contains(path, "linux-vdso") ||
+           str_starts_with(path, "/lib/") ||
+           str_starts_with(path, "/usr/lib/") ||
+           str_starts_with(path, "/usr/local/lib/") ||
+           str_contains(path, "libc.so") ||
+           str_contains(path, "libm.so") ||
+           str_contains(path, "libpthread") ||
+           str_contains(path, "libdl.so") ||
+           str_contains(path, "librt.so") ||
+           str_contains(path, "ld-linux") ||
+           str_contains(path, "libstdc++") ||
+           str_contains(path, "libgcc_s") ||
+           str_contains(path, "libasan") ||
+           str_contains(path, "libubsan") ||
+           str_contains(path, "liblsan") ||
+           str_contains(path, "libtsan") ||
+           str_contains(path, "vgpreload");
+}
+
+bool phdr_contains_addr(const struct dl_phdr_info* info, std::uintptr_t addr) noexcept {
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_LOAD && ph.p_memsz > 0) {
+            const auto start = static_cast<std::uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+            const auto end = start + static_cast<std::uintptr_t>(ph.p_memsz);
+            if (addr >= start && addr < end) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void add_linux_writable_segments(const struct dl_phdr_info* info,
+                                 MemoryRange* out,
+                                 std::size_t max_ranges,
+                                 std::size_t& count) noexcept {
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum && count < max_ranges; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W) != 0 && ph.p_memsz > 0) {
+            const auto start = static_cast<std::uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+            const auto end = start + static_cast<std::uintptr_t>(ph.p_memsz);
+            out[count++] = MemoryRange{start, end};
+        }
+    }
+}
+
+struct PhdrCallbackCtx {
+    MemoryRange* out;
+    std::size_t max_ranges;
+    std::size_t count;
+    std::uintptr_t target_addr;
+    std::uintptr_t self_addr;
+};
+
+int linux_phdr_callback(struct dl_phdr_info* info, std::size_t, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<PhdrCallbackCtx*>(raw_ctx);
+    const bool is_main = (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0');
+    if (is_main) {
+        add_linux_writable_segments(info, ctx->out, ctx->max_ranges, ctx->count);
+        return ctx->count >= ctx->max_ranges ? 1 : 0;
+    }
+    if (ctx->self_addr != 0 && phdr_contains_addr(info, ctx->self_addr)) {
+        return 0;
+    }
+    if (is_ignored_linux_dso(info->dlpi_name)) {
+        return 0;
+    }
+    add_linux_writable_segments(info, ctx->out, ctx->max_ranges, ctx->count);
+    return ctx->count >= ctx->max_ranges ? 1 : 0;
+}
+
+int linux_module_phdr_callback(struct dl_phdr_info* info, std::size_t, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<PhdrCallbackCtx*>(raw_ctx);
+    if (!phdr_contains_addr(info, ctx->target_addr)) {
+        return 0;
+    }
+    add_linux_writable_segments(info, ctx->out, ctx->max_ranges, ctx->count);
+    return 1;
+}
+#endif
+
+#if defined(_WIN32)
+bool ascii_eq_ci(char a, char b) noexcept {
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+    return a == b;
+}
+
+bool str_contains_ci(const char* haystack, const char* needle) noexcept {
+    if (haystack == nullptr || needle == nullptr) {
+        return false;
+    }
+    const std::size_t nlen = std::strlen(needle);
+    if (nlen == 0) {
+        return true;
+    }
+    for (std::size_t i = 0; haystack[i] != '\0'; ++i) {
+        std::size_t j = 0;
+        while (j < nlen && haystack[i + j] != '\0' && ascii_eq_ci(haystack[i + j], needle[j])) {
+            ++j;
+        }
+        if (j == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_ignored_win_module(const char* path, const char* name) noexcept {
+    if (str_contains_ci(path, "\\windows\\") ||
+        str_contains_ci(path, "/windows/") ||
+        str_contains_ci(path, "\\system32\\") ||
+        str_contains_ci(path, "\\syswow64\\")) {
+        return true;
+    }
+    static constexpr const char* kSysDlls[] = {
+        "ntdll", "kernel32", "kernelbase", "ucrtbase", "msvcrt",
+        "advapi32", "user32", "gdi32", "sechost", "rpcrt4",
+        "win32u", "bcrypt", "crypt32", "ws2_32",
+    };
+    for (const char* s : kSysDlls) {
+        if (str_contains_ci(name, s)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void add_pe_writable_sections(HMODULE mod,
+                              MemoryRange* out,
+                              std::size_t max_ranges,
+                              std::size_t& count) noexcept {
+    if (mod == nullptr || count >= max_ranges) {
+        return;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return;
+    }
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && count < max_ranges; ++i) {
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0 && sec[i].Misc.VirtualSize > 0) {
+            const std::uintptr_t start = base + sec[i].VirtualAddress;
+            const std::uintptr_t end = start + sec[i].Misc.VirtualSize;
+            out[count++] = MemoryRange{start, end};
+        }
+    }
+}
 #endif
 
 }  // namespace
@@ -1010,43 +1200,102 @@ void resume_and_cleanup(SnapshotSession& session) noexcept {
 #endif
 }
 
+std::size_t discover_module_global_ranges(const void* addr_in_module,
+                                         MemoryRange* out,
+                                         std::size_t max_ranges) noexcept {
+    if (addr_in_module == nullptr || out == nullptr || max_ranges == 0) {
+        return 0;
+    }
+    std::size_t count = 0;
+#if defined(__APPLE__)
+    Dl_info info{};
+    if (dladdr(addr_in_module, &info) == 0 || info.dli_fbase == nullptr) {
+        return 0;
+    }
+    const auto* header = static_cast<const struct mach_header_64*>(info.dli_fbase);
+    add_macos_header_ranges(header, out, max_ranges, count);
+#elif defined(__linux__)
+    PhdrCallbackCtx ctx{out, max_ranges, 0,
+                        reinterpret_cast<std::uintptr_t>(addr_in_module), 0};
+    dl_iterate_phdr(&linux_module_phdr_callback, &ctx);
+    count = ctx.count;
+#elif defined(_WIN32)
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(addr_in_module), &mod) != 0 &&
+        mod != nullptr) {
+        add_pe_writable_sections(mod, out, max_ranges, count);
+    }
+#else
+    (void)addr_in_module;
+#endif
+    return count;
+}
+
 std::size_t discover_global_ranges(MemoryRange* out, std::size_t max_ranges) noexcept {
     std::size_t count = 0;
 #if defined(__APPLE__)
-    const auto* header = reinterpret_cast<const struct mach_header_64*>(_dyld_get_image_header(0));
-    if (header == nullptr) {
+    const auto* main_header = reinterpret_cast<const struct mach_header_64*>(_dyld_get_image_header(0));
+    if (main_header == nullptr) {
         return 0;
     }
-    add_section(header, "__DATA", "__data", out, max_ranges, count);
-    add_section(header, "__DATA", "__bss", out, max_ranges, count);
-    add_section(header, "__DATA", "__common", out, max_ranges, count);
-    add_section(header, "__DATA_DIRTY", "__data", out, max_ranges, count);
-    add_section(header, "__DATA_DIRTY", "__bss", out, max_ranges, count);
+    add_macos_header_ranges(main_header, out, max_ranges, count);
+
+    Dl_info self_info{};
+    const void* self_base =
+        (dladdr(reinterpret_cast<const void*>(&discover_global_ranges), &self_info) != 0)
+            ? self_info.dli_fbase
+            : nullptr;
+
+    const std::uint32_t img_count = _dyld_image_count();
+    for (std::uint32_t i = 1; i < img_count && count < max_ranges; ++i) {
+        const auto* hdr = reinterpret_cast<const struct mach_header_64*>(_dyld_get_image_header(i));
+        if (hdr == nullptr || hdr == main_header ||
+            (self_base != nullptr && static_cast<const void*>(hdr) == self_base)) {
+            continue;
+        }
+        const char* name = _dyld_get_image_name(i);
+        if (is_ignored_macos_dso(name)) {
+            continue;
+        }
+        add_macos_header_ranges(hdr, out, max_ranges, count);
+    }
 #elif defined(__linux__)
-    PhdrCallbackCtx ctx{out, max_ranges, 0};
+    PhdrCallbackCtx ctx{out, max_ranges, 0, 0,
+                        reinterpret_cast<std::uintptr_t>(&discover_global_ranges)};
     dl_iterate_phdr(&linux_phdr_callback, &ctx);
     count = ctx.count;
 #elif defined(_WIN32)
-    HMODULE mod = GetModuleHandleW(nullptr);
-    if (mod == nullptr) {
+    HMODULE main_mod = GetModuleHandleW(nullptr);
+    if (main_mod == nullptr) {
         return 0;
     }
-    const auto base = reinterpret_cast<std::uintptr_t>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return 0;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return 0;
-    }
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && count < max_ranges; ++i) {
-        if ((sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0 && sec[i].Misc.VirtualSize > 0) {
-            const std::uintptr_t start = base + sec[i].VirtualAddress;
-            const std::uintptr_t end = start + sec[i].Misc.VirtualSize;
-            out[count++] = MemoryRange{start, end};
+    add_pe_writable_sections(main_mod, out, max_ranges, count);
+
+    HMODULE self_mod = nullptr;
+    (void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCSTR>(&discover_global_ranges), &self_mod);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                                           GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32 me{};
+        me.dwSize = sizeof(me);
+        if (Module32First(snap, &me)) {
+            do {
+                if (me.hModule == nullptr || me.hModule == main_mod ||
+                    (self_mod != nullptr && me.hModule == self_mod)) {
+                    continue;
+                }
+                if (is_ignored_win_module(me.szExePath, me.szModule)) {
+                    continue;
+                }
+                add_pe_writable_sections(me.hModule, out, max_ranges, count);
+            } while (count < max_ranges && Module32Next(snap, &me));
         }
+        CloseHandle(snap);
     }
 #else
     (void)out;

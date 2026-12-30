@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gruagach/export.hpp"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -29,7 +31,7 @@ enum class GcTriggerCause : std::uint8_t {
     PeriodicTimer = 7,
 };
 
-const char* gc_trigger_cause_name(GcTriggerCause cause) noexcept;
+GRUAGACH_API const char* gc_trigger_cause_name(GcTriggerCause cause) noexcept;
 
 using GcLogSink = void (*)(const char* line, std::size_t len, void* user_data) noexcept;
 
@@ -131,7 +133,7 @@ struct GcLogRecord {
 // Lock-free bounded Vyukov ring buffer + lazily started background formatter/I/O
 // thread. Producers never lock, never allocate, never format strings, and never
 // perform I/O; when the ring is full, events are dropped immediately and counted.
-class AsyncGcLogger {
+class GRUAGACH_API AsyncGcLogger {
 public:
     static constexpr std::size_t kRingCapacity = 256;
     static constexpr std::size_t kRingMask = kRingCapacity - 1;
@@ -207,10 +209,10 @@ private:
 //   "1" / "info" / "gc" -> Info
 //   "debug" / "gc*" -> Debug
 //   "trace" / "gc+age=trace" -> Trace
-GcLogLevel parse_gc_log_level_env(const char* value) noexcept;
+GRUAGACH_API GcLogLevel parse_gc_log_level_env(const char* value) noexcept;
 
 // Formats bytes in compact HotSpot style (e.g., "0K", "512B", "4K", "2M", "1G").
-void format_gc_bytes(std::size_t bytes, char* out, std::size_t cap) noexcept;
+GRUAGACH_API void format_gc_bytes(std::size_t bytes, char* out, std::size_t cap) noexcept;
 
 // Zero-heap-allocation JVM HotSpot Unified Logging emitters.
 // Typically called exclusively by AsyncGcLogger's background worker thread.
