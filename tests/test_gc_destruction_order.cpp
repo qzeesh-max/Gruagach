@@ -433,6 +433,54 @@ int main() {
     CHECK(g_log.size() == 1000);
     CHECK(gc.live_object_count() == 0);
 
+    // 11. Bounded incremental delete dispatch preserves off-thread topological order
+    //     AND keeps mutual cycle SCCs atomic across chunk boundaries.
+    reset_log();
+    make_upstream_cycle_downstream(gc);
+    scrub_stack();
+    CHECK(gc.collect_async());
+    gc.wait_for_collection();
+    CHECK(gc.pending_delete_count() == 4);
+
+    const std::size_t c1 = gc.process_deletes_bounded(1);
+    CHECK(c1 == 1);
+    CHECK(g_log.size() == 1 && g_log[0] == "Upstream");
+
+    const std::size_t c2 = gc.process_deletes_bounded(1);
+    CHECK(c2 == 2);  // Must atomically include BOTH CycleB and CycleA
+    CHECK(g_log.size() == 3 && g_log[1] == "CycleB" && g_log[2] == "CycleA");
+
+    const std::size_t c3 = gc.process_deletes_bounded(1);
+    CHECK(c3 == 1);
+    CHECK(g_log.size() == 4 && g_log[3] == "Downstream");
+    CHECK(g_order_violations == 0);
+    CHECK(gc.pending_delete_count() == 0);
+
+    // 12. Multiple queued async cycles before process_deletes() preserve order for both.
+    // Run make_upstream_cycle_downstream() first since it internally calls collect()
+    // to separate CycleA and CycleB birth_cycle values.
+    reset_log();
+    make_upstream_cycle_downstream(gc);
+    scrub_stack();
+    CHECK(gc.collect_async());
+    gc.wait_for_collection();
+    CHECK(gc.pending_delete_count() == 4);
+
+    make_linear_chain();
+    scrub_stack();
+    CHECK(gc.collect_async());
+    gc.wait_for_collection();
+    CHECK(gc.pending_delete_count() == 8);
+
+    CHECK(gc.process_deletes() == 8);
+    CHECK(g_order_violations == 0);
+    CHECK(index_of("A") >= 0 && index_of("A") < index_of("B"));
+    CHECK(index_of("B") < index_of("C"));
+    CHECK(index_of("C") < index_of("D"));
+    CHECK(index_of("Upstream") >= 0 && index_of("Upstream") < index_of("CycleB"));
+    CHECK(index_of("CycleB") < index_of("CycleA"));
+    CHECK(index_of("CycleA") < index_of("Downstream"));
+
     std::printf("test_gc_destruction_order: ALL PASSED\n");
     return 0;
 }

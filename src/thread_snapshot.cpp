@@ -17,6 +17,7 @@
 #include <link.h>
 #include <linux/futex.h>
 #include <mutex>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -290,6 +291,34 @@ bool parse_hex_value(const char*& p, const char* end, std::uintptr_t& out) noexc
     return any;
 }
 
+struct alignas(64) LinuxStackCacheSlot {
+    std::atomic<pid_t> tid{0};
+    std::atomic<std::uintptr_t> stack_lo{0};
+    std::atomic<std::uintptr_t> stack_hi{0};
+};
+
+constexpr std::size_t kLinuxStackCacheCap = kMaxSnapshotThreads * 2;
+LinuxStackCacheSlot g_linux_stack_cache[kLinuxStackCacheCap]{};
+
+bool lookup_cached_stack_linux(std::uintptr_t sp,
+                               std::uintptr_t& out_lo,
+                               std::uintptr_t& out_hi) noexcept {
+    for (std::size_t i = 0; i < kLinuxStackCacheCap; ++i) {
+        const pid_t tid = g_linux_stack_cache[i].tid.load(std::memory_order_acquire);
+        if (tid <= 0) {
+            continue;
+        }
+        const std::uintptr_t lo = g_linux_stack_cache[i].stack_lo.load(std::memory_order_relaxed);
+        const std::uintptr_t hi = g_linux_stack_cache[i].stack_hi.load(std::memory_order_relaxed);
+        if (hi > lo && sp >= lo && sp < hi) {
+            out_lo = lo;
+            out_hi = hi;
+            return true;
+        }
+    }
+    return false;
+}
+
 void resolve_all_stack_vmas(ThreadSnapshot* snaps, std::size_t count) noexcept {
     if (count == 0) {
         return;
@@ -299,7 +328,15 @@ void resolve_all_stack_vmas(ThreadSnapshot* snaps, std::size_t count) noexcept {
     std::size_t remaining = 0;
     for (std::size_t i = 0; i < count; ++i) {
         if (snaps[i].valid && snaps[i].sp != 0) {
-            ++remaining;
+            std::uintptr_t lo = 0;
+            std::uintptr_t hi = 0;
+            if (lookup_cached_stack_linux(snaps[i].sp, lo, hi)) {
+                snaps[i].stack_lo = lo;
+                snaps[i].stack_hi = hi;
+                resolved[i] = true;
+            } else {
+                ++remaining;
+            }
         } else {
             snaps[i].valid = false;
             resolved[i] = true;
@@ -438,6 +475,20 @@ int linux_phdr_callback(struct dl_phdr_info* info, std::size_t, void* raw_ctx) n
 }
 
 #elif defined(_WIN32)
+
+using NtGetNextThreadFn = LONG (NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+
+NtGetNextThreadFn get_nt_get_next_thread() noexcept {
+    static NtGetNextThreadFn s_fn = []() noexcept -> NtGetNextThreadFn {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (ntdll == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<NtGetNextThreadFn>(
+            reinterpret_cast<void*>(GetProcAddress(ntdll, "NtGetNextThread")));
+    }();
+    return s_fn;
+}
 
 bool query_win32_stack_hi(std::uintptr_t sp, std::uintptr_t& out_hi) noexcept {
     MEMORY_BASIC_INFORMATION mbi{};
@@ -697,35 +748,84 @@ void prepare_and_suspend(SnapshotSession& session,
 #elif defined(_WIN32)
     session.self_tid = static_cast<std::uint32_t>(GetCurrentThreadId());
     session.handle_count = 0;
-    const DWORD self_pid = GetCurrentProcessId();
 
-    // Enumerate peer TIDs BEFORE suspending any thread so we never deadlock on
-    // locks held inside CreateToolhelp32Snapshot / kernel heap paths.
-    DWORD peer_tids[kMaxSnapshotThreads]{};
+    constexpr ACCESS_MASK kThreadAccess =
+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+    constexpr LONG kStatusNoMoreEntries = static_cast<LONG>(0x8000001A);
+
+    // Enumerate peer threads BEFORE suspending any thread so we never deadlock on
+    // kernel/loader locks. Prefer per-process NtGetNextThread (~68 us on Wine)
+    // and fall back cleanly to CreateToolhelp32Snapshot (~1.3 ms) if unavailable.
+    HANDLE peer_handles[kMaxSnapshotThreads]{};
     std::size_t peer_count = 0;
-    HANDLE snap_h = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap_h != INVALID_HANDLE_VALUE) {
-        THREADENTRY32 te{};
-        te.dwSize = sizeof(te);
-        if (Thread32First(snap_h, &te)) {
-            do {
-                if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
-                    te.th32OwnerProcessID == self_pid &&
-                    te.th32ThreadID != session.self_tid &&
-                    peer_count < kMaxSnapshotThreads) {
-                    peer_tids[peer_count++] = te.th32ThreadID;
+    bool used_nt = false;
+
+    if (NtGetNextThreadFn nt_next = get_nt_get_next_thread(); nt_next != nullptr) {
+        const HANDLE self_proc = GetCurrentProcess();
+        HANDLE cursor = nullptr;
+        bool cursor_saved = false;
+        used_nt = true;
+        for (;;) {
+            HANDLE next = nullptr;
+            const LONG status = nt_next(self_proc, cursor, kThreadAccess, 0, 0, &next);
+            if (status < 0 || next == nullptr) {
+                if (cursor == nullptr && status != kStatusNoMoreEntries) {
+                    used_nt = false;
                 }
-                te.dwSize = sizeof(te);
-            } while (Thread32Next(snap_h, &te));
+                if (cursor != nullptr && !cursor_saved) {
+                    CloseHandle(cursor);
+                }
+                break;
+            }
+            if (cursor != nullptr && !cursor_saved) {
+                CloseHandle(cursor);
+            }
+            const DWORD tid = GetThreadId(next);
+            if (tid != session.self_tid && peer_count < kMaxSnapshotThreads) {
+                peer_handles[peer_count++] = next;
+                cursor_saved = true;
+            } else {
+                cursor_saved = false;
+            }
+            cursor = next;
+            if (peer_count >= kMaxSnapshotThreads) {
+                if (!cursor_saved) {
+                    CloseHandle(cursor);
+                }
+                break;
+            }
         }
-        CloseHandle(snap_h);
+    }
+
+    if (!used_nt) {
+        const DWORD self_pid = GetCurrentProcessId();
+        HANDLE snap_h = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap_h != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap_h, &te)) {
+                do {
+                    if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
+                        te.th32OwnerProcessID == self_pid &&
+                        te.th32ThreadID != session.self_tid &&
+                        peer_count < kMaxSnapshotThreads) {
+                        HANDLE th = OpenThread(kThreadAccess, FALSE, te.th32ThreadID);
+                        if (th != nullptr) {
+                            peer_handles[peer_count++] = th;
+                        }
+                    }
+                    te.dwSize = sizeof(te);
+                } while (Thread32Next(snap_h, &te));
+            }
+            CloseHandle(snap_h);
+        }
     }
 
     // Suspend peers and capture integer/control registers + stack ranges.
-    for (std::size_t i = 0; i < peer_count && session.count < kMaxSnapshotThreads; ++i) {
-        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                               FALSE, peer_tids[i]);
-        if (th == nullptr) {
+    for (std::size_t i = 0; i < peer_count; ++i) {
+        HANDLE th = peer_handles[i];
+        if (session.count >= kMaxSnapshotThreads) {
+            CloseHandle(th);
             continue;
         }
         const DWORD prev_suspend = SuspendThread(th);
@@ -888,6 +988,64 @@ std::size_t discover_global_ranges(MemoryRange* out, std::size_t max_ranges) noe
     (void)max_ranges;
 #endif
     return count;
+}
+
+void register_current_thread_stack() noexcept {
+#if defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+        return;
+    }
+    void* stack_addr = nullptr;
+    std::size_t stack_size = 0;
+    const int rc = pthread_attr_getstack(&attr, &stack_addr, &stack_size);
+    (void)pthread_attr_destroy(&attr);
+    if (rc != 0 || stack_addr == nullptr || stack_size == 0) {
+        return;
+    }
+
+    const auto lo = reinterpret_cast<std::uintptr_t>(stack_addr);
+    const auto hi = lo + stack_size;
+    if (hi <= lo) {
+        return;
+    }
+
+    const pid_t my_tid = static_cast<pid_t>(syscall(SYS_gettid));
+    // Update existing slot if already registered.
+    for (std::size_t i = 0; i < kLinuxStackCacheCap; ++i) {
+        if (g_linux_stack_cache[i].tid.load(std::memory_order_acquire) == my_tid) {
+            g_linux_stack_cache[i].stack_lo.store(lo, std::memory_order_relaxed);
+            g_linux_stack_cache[i].stack_hi.store(hi, std::memory_order_relaxed);
+            return;
+        }
+    }
+    // Claim an empty slot with sentinel -1 before publishing my_tid.
+    for (std::size_t i = 0; i < kLinuxStackCacheCap; ++i) {
+        pid_t expected = 0;
+        if (g_linux_stack_cache[i].tid.compare_exchange_strong(
+                expected, -1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            g_linux_stack_cache[i].stack_lo.store(lo, std::memory_order_relaxed);
+            g_linux_stack_cache[i].stack_hi.store(hi, std::memory_order_relaxed);
+            g_linux_stack_cache[i].tid.store(my_tid, std::memory_order_release);
+            return;
+        }
+    }
+#endif
+}
+
+void unregister_current_thread_stack() noexcept {
+#if defined(__linux__)
+    const pid_t my_tid = static_cast<pid_t>(syscall(SYS_gettid));
+    for (std::size_t i = 0; i < kLinuxStackCacheCap; ++i) {
+        if (g_linux_stack_cache[i].tid.load(std::memory_order_acquire) == my_tid) {
+            g_linux_stack_cache[i].tid.store(-1, std::memory_order_release);
+            g_linux_stack_cache[i].stack_lo.store(0, std::memory_order_relaxed);
+            g_linux_stack_cache[i].stack_hi.store(0, std::memory_order_relaxed);
+            g_linux_stack_cache[i].tid.store(0, std::memory_order_release);
+            return;
+        }
+    }
+#endif
 }
 
 }  // namespace gruagach

@@ -33,6 +33,8 @@ struct TypeDescriptor {
     std::size_t dyn_field_count = 0;
     void (*destroy)(void* obj) noexcept = nullptr;
     bool conservative_scan = false;
+    bool has_unbarriered_ptrs = false;
+    bool is_leaf = false;
 };
 
 template <typename T>
@@ -263,15 +265,35 @@ consteval void collect_pointer_array_offsets(std::meta::info t,
 consteval void collect_fields(std::meta::info type,
                               std::size_t base_off,
                               std::vector<std::size_t>& ptr_offsets,
-                              std::vector<DynFieldDesc>& dyn_fields) {
+                              std::vector<DynFieldDesc>& dyn_fields,
+                              bool& has_unbarriered) {
     type = std::meta::remove_cv(std::meta::dealias(type));
 
     if (std::meta::is_bounded_array_type(type)) {
         const auto ext = std::meta::extent(type, 0);
+        if (ext == 0) {
+            return;
+        }
         const auto elem = std::meta::remove_extent(type);
+        std::vector<std::size_t> elem_ptrs;
+        std::vector<DynFieldDesc> elem_dyns;
+        bool elem_unbarriered = false;
+        collect_fields(elem, 0, elem_ptrs, elem_dyns, elem_unbarriered);
+        if (elem_ptrs.empty() && elem_dyns.empty()) {
+            return;
+        }
+        if (elem_unbarriered) {
+            has_unbarriered = true;
+        }
         const auto elem_sz = std::meta::size_of(elem);
         for (std::size_t i = 0; i < ext; ++i) {
-            collect_fields(elem, base_off + i * elem_sz, ptr_offsets, dyn_fields);
+            const std::size_t cur = base_off + i * elem_sz;
+            for (std::size_t off : elem_ptrs) {
+                ptr_offsets.push_back(cur + off);
+            }
+            for (DynFieldDesc d : elem_dyns) {
+                dyn_fields.push_back(DynFieldDesc{cur + d.offset, d.scan});
+            }
         }
         return;
     }
@@ -280,9 +302,28 @@ consteval void collect_fields(std::meta::info type,
         const auto args = std::meta::template_arguments_of(type);
         const auto elem = std::meta::remove_cv(std::meta::dealias(args[0]));
         const auto ext = std::meta::extract<std::size_t>(args[1]);
+        if (ext == 0) {
+            return;
+        }
+        std::vector<std::size_t> elem_ptrs;
+        std::vector<DynFieldDesc> elem_dyns;
+        bool elem_unbarriered = false;
+        collect_fields(elem, 0, elem_ptrs, elem_dyns, elem_unbarriered);
+        if (elem_ptrs.empty() && elem_dyns.empty()) {
+            return;
+        }
+        if (elem_unbarriered) {
+            has_unbarriered = true;
+        }
         const auto elem_sz = std::meta::size_of(elem);
         for (std::size_t i = 0; i < ext; ++i) {
-            collect_fields(elem, base_off + i * elem_sz, ptr_offsets, dyn_fields);
+            const std::size_t cur = base_off + i * elem_sz;
+            for (std::size_t off : elem_ptrs) {
+                ptr_offsets.push_back(cur + off);
+            }
+            for (DynFieldDesc d : elem_dyns) {
+                dyn_fields.push_back(DynFieldDesc{cur + d.offset, d.scan});
+            }
         }
         return;
     }
@@ -311,12 +352,14 @@ consteval void collect_fields(std::meta::info type,
         return;
     }
 
+    const bool inside_gc_ptr = is_gc_ptr(type);
     const auto ctx = std::meta::access_context::unchecked();
 
     for (auto b : std::meta::bases_of(type, ctx)) {
         if (std::meta::is_virtual(b)) continue;
         const auto boff = static_cast<std::size_t>(std::meta::offset_of(b).bytes);
-        collect_fields(std::meta::type_of(b), base_off + boff, ptr_offsets, dyn_fields);
+        collect_fields(std::meta::type_of(b), base_off + boff, ptr_offsets, dyn_fields,
+                       has_unbarriered);
     }
 
     for (auto m : std::meta::nonstatic_data_members_of(type, ctx)) {
@@ -352,23 +395,31 @@ consteval void collect_fields(std::meta::info type,
         if (annotated) {
             if (std::meta::is_pointer_type(mtype)) {
                 ptr_offsets.push_back(moff);
+                if (!inside_gc_ptr) {
+                    has_unbarriered = true;
+                }
             } else if (is_std_atomic(mtype)) {
                 const auto args = std::meta::template_arguments_of(mtype);
                 const auto inner = std::meta::remove_cv(std::meta::dealias(args[0]));
                 if (std::meta::is_pointer_type(inner)) {
                     ptr_offsets.push_back(moff);
+                    if (!inside_gc_ptr) {
+                        has_unbarriered = true;
+                    }
                 }
             } else if (std::meta::is_bounded_array_type(mtype) || is_std_array(mtype)) {
                 const std::size_t before = ptr_offsets.size();
                 collect_pointer_array_offsets(mtype, moff, ptr_offsets);
                 if (ptr_offsets.size() == before) {
-                    collect_fields(mtype, moff, ptr_offsets, dyn_fields);
+                    collect_fields(mtype, moff, ptr_offsets, dyn_fields, has_unbarriered);
+                } else if (!inside_gc_ptr) {
+                    has_unbarriered = true;
                 }
             } else if (std::meta::is_class_type(mtype)) {
-                collect_fields(mtype, moff, ptr_offsets, dyn_fields);
+                collect_fields(mtype, moff, ptr_offsets, dyn_fields, has_unbarriered);
             }
         } else {
-            collect_fields(mtype, moff, ptr_offsets, dyn_fields);
+            collect_fields(mtype, moff, ptr_offsets, dyn_fields, has_unbarriered);
         }
     }
 }
@@ -377,7 +428,8 @@ template <typename T>
 consteval std::span<const std::size_t> reflected_ptr_offsets() {
     std::vector<std::size_t> ptrs;
     std::vector<DynFieldDesc> dyns;
-    collect_fields(^^T, 0, ptrs, dyns);
+    bool has_unbarriered = false;
+    collect_fields(^^T, 0, ptrs, dyns, has_unbarriered);
     return std::define_static_array(ptrs);
 }
 
@@ -385,8 +437,18 @@ template <typename T>
 consteval std::span<const DynFieldDesc> reflected_dyn_fields() {
     std::vector<std::size_t> ptrs;
     std::vector<DynFieldDesc> dyns;
-    collect_fields(^^T, 0, ptrs, dyns);
+    bool has_unbarriered = false;
+    collect_fields(^^T, 0, ptrs, dyns, has_unbarriered);
     return std::define_static_array(dyns);
+}
+
+template <typename T>
+consteval bool reflected_has_unbarriered_ptrs() {
+    std::vector<std::size_t> ptrs;
+    std::vector<DynFieldDesc> dyns;
+    bool has_unbarriered = false;
+    collect_fields(^^T, 0, ptrs, dyns, has_unbarriered);
+    return has_unbarriered;
 }
 
 template <typename T>
@@ -405,6 +467,7 @@ template <typename T>
 const TypeDescriptor& descriptor_of() noexcept {
     static constexpr auto kPtrOffsets = detail::reflected_ptr_offsets<T>();
     static constexpr auto kDynFields = detail::reflected_dyn_fields<T>();
+    static constexpr bool kHasUnbarriered = detail::reflected_has_unbarriered_ptrs<T>();
     static constexpr TypeDescriptor kDescriptor{
         .name = detail::reflected_type_name<T>(),
         .size = sizeof(T),
@@ -415,6 +478,8 @@ const TypeDescriptor& descriptor_of() noexcept {
         .dyn_field_count = kDynFields.size(),
         .destroy = std::is_trivially_destructible_v<T> ? nullptr : &detail::destroy_object<T>,
         .conservative_scan = false,
+        .has_unbarriered_ptrs = kHasUnbarriered,
+        .is_leaf = (kPtrOffsets.empty() && kDynFields.empty()),
     };
     return kDescriptor;
 }
@@ -430,6 +495,8 @@ inline const TypeDescriptor& untyped_descriptor() noexcept {
         .dyn_field_count = 0,
         .destroy = nullptr,
         .conservative_scan = true,
+        .has_unbarriered_ptrs = true,
+        .is_leaf = false,
     };
     return kDescriptor;
 }

@@ -1,4 +1,5 @@
 #include "gruagach/allocator.hpp"
+#include "gruagach/thread_snapshot.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -16,6 +17,9 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
 #define MAP_ANONYMOUS MAP_ANON
 #endif
@@ -34,8 +38,8 @@ struct ThreadSlabCache {
     std::int64_t local_count = 0;
     std::uint64_t local_total_alloc_bytes = 0;
 
-    std::array<AllocHeader*, SlabAllocator::kNumSizeClasses> heads{};
-    std::array<std::uint16_t, SlabAllocator::kNumSizeClasses> counts{};
+    std::array<AllocHeader*, SlabAllocator::kTotalSmallClasses> heads{};
+    std::array<std::uint16_t, SlabAllocator::kTotalSmallClasses> counts{};
 
     void reset_local() noexcept {
         heads.fill(nullptr);
@@ -70,12 +74,58 @@ void* vm_alloc(std::size_t bytes) noexcept {
 #endif
 }
 
+void* vm_alloc_watch(std::size_t bytes, bool& out_watch) noexcept {
+#if defined(_WIN32)
+    void* mem = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH,
+                             PAGE_READWRITE);
+    if (mem != nullptr) {
+        out_watch = true;
+        return mem;
+    }
+    out_watch = false;
+    return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    out_watch = false;
+    return vm_alloc(bytes);
+#endif
+}
+
 void vm_free(void* ptr, std::size_t bytes) noexcept {
 #if defined(_WIN32)
     (void)bytes;
     VirtualFree(ptr, 0, MEM_RELEASE);
 #else
     munmap(ptr, bytes);
+#endif
+}
+
+bool is_leaf_descriptor(const TypeDescriptor* desc) noexcept {
+    return desc != nullptr && desc->is_leaf;
+}
+
+void vm_advise_hugepage(void* ptr, std::size_t bytes) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (bytes >= SlabAllocator::kMaxSlabSize) {
+        (void)madvise(ptr, bytes, MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+bool vm_mark_dontfork(void* ptr, std::size_t bytes) noexcept {
+#if defined(__linux__) && defined(MADV_DONTFORK)
+    return madvise(ptr, bytes, MADV_DONTFORK) == 0;
+#elif defined(__APPLE__)
+    return vm_inherit(mach_task_self(),
+                      reinterpret_cast<vm_address_t>(ptr),
+                      static_cast<vm_size_t>(bytes),
+                      VM_INHERIT_NONE) == KERN_SUCCESS;
+#else
+    (void)ptr;
+    (void)bytes;
+    return false;
 #endif
 }
 
@@ -146,6 +196,7 @@ thread_local ThreadSlabCache* t_tlab_ptr = nullptr;
 #endif
 
 void tlab_thread_exit(void* ptr) noexcept {
+    unregister_current_thread_stack();
 #if !defined(__APPLE__)
     t_tlab_ptr = nullptr;
 #endif
@@ -182,6 +233,7 @@ void init_tlab_key() noexcept {
 #if !defined(__APPLE__)
     t_tlab_ptr = tlab;
 #endif
+    register_current_thread_stack();
     return tlab;
 }
 
@@ -218,6 +270,7 @@ void destroy_current_thread_tlab() noexcept {
     tlab->flush_to_owner();
     delete tlab;
 #else
+    unregister_current_thread_stack();
     auto* tlab = get_tlab_if_exists();
     if (tlab == nullptr) {
         return;
@@ -388,7 +441,7 @@ void SlabAllocator::detach_tlab(ThreadSlabCache* tlab) noexcept {
     if (tlab == nullptr || tlab->owner != this || tlab->owner_gen != generation_) {
         return;
     }
-    for (std::size_t sc = 0; sc < kNumSizeClasses; ++sc) {
+    for (std::size_t sc = 0; sc < kTotalSmallClasses; ++sc) {
         AllocHeader* head = tlab->heads[sc];
         if (head != nullptr) {
             head->batch_next = nullptr;
@@ -407,7 +460,7 @@ void SlabAllocator::flush_thread_cache() noexcept {
     if (tlab == nullptr || tlab->owner != this || tlab->owner_gen != generation_) {
         return;
     }
-    for (std::size_t sc = 0; sc < kNumSizeClasses; ++sc) {
+    for (std::size_t sc = 0; sc < kTotalSmallClasses; ++sc) {
         AllocHeader* head = tlab->heads[sc];
         if (head != nullptr) {
             head->batch_next = nullptr;
@@ -472,26 +525,72 @@ std::size_t SlabAllocator::round_up_page(std::size_t bytes) noexcept {
     return align_up(bytes, get_page_size());
 }
 
+void SlabAllocator::record_vm_bounds(void* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr || bytes == 0) {
+        return;
+    }
+    const auto lo = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto hi = lo + bytes;
+
+    std::uintptr_t cur_min = min_vm_addr_.load(std::memory_order_relaxed);
+    while (lo < cur_min &&
+           !min_vm_addr_.compare_exchange_weak(cur_min, lo,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed)) {
+    }
+    std::uintptr_t cur_max = max_vm_addr_.load(std::memory_order_relaxed);
+    while (hi > cur_max &&
+           !max_vm_addr_.compare_exchange_weak(cur_max, hi,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed)) {
+    }
+}
+
 AllocHeader* SlabAllocator::refill_class_batch(std::uint8_t size_class,
                                                std::uint16_t& out_count) noexcept {
-    const std::size_t slot_size = kClassSizes[size_class];
-    const std::size_t batch_cap = kTlabBatchSizes[size_class];
-    const std::size_t slab_bytes = round_up_page(std::max(kSlabSize, slot_size * 4));
+    const bool leaf_pool = (size_class >= kNumSizeClasses);
+    const std::uint8_t base_sc = base_size_class(size_class);
+    const std::size_t slot_size = kClassSizes[base_sc];
+    const std::size_t batch_cap = kTlabBatchSizes[base_sc];
+    // Adaptive geometric ramp per size class: zero RSS bloat on small heaps,
+    // up to 8x fewer VMAs and huge-page backing on large resident heaps.
+    const std::uint32_t slab_idx = slabs_per_class_[size_class].fetch_add(1, std::memory_order_relaxed);
+    std::size_t target_slab = kMinSlabSize;
+    if (slab_idx >= 8u) {
+        target_slab = kMaxSlabSize;
+    } else if (slab_idx >= 4u) {
+        target_slab = kMinSlabSize * 4;
+    } else if (slab_idx >= 2u) {
+        target_slab = kMinSlabSize * 2;
+    }
+    const std::size_t slab_bytes = round_up_page(std::max(target_slab, slot_size * 4));
 
-    void* mem = vm_alloc(slab_bytes);
+    bool has_ww = false;
+    void* mem = leaf_pool ? vm_alloc(slab_bytes) : vm_alloc_watch(slab_bytes, has_ww);
     if (mem == nullptr) {
         out_count = 0;
         return nullptr;
     }
-
-    auto* chunk = new (mem) SlabChunk{};
-    chunk->next = nullptr;
-    chunk->size = slab_bytes;
-    chunks_.push(chunk);
+    record_vm_bounds(mem, slab_bytes);
+    vm_advise_hugepage(mem, slab_bytes);
+    slab_chunk_count_.fetch_add(1, std::memory_order_relaxed);
 
     const std::size_t header_end = align_up(sizeof(SlabChunk), alignof(AllocHeader));
     auto* cur = static_cast<std::byte*>(mem) + header_end;
     auto* end = static_cast<std::byte*>(mem) + slab_bytes;
+    const auto slot_shift = static_cast<std::uint8_t>(base_sc + 7);
+    const std::size_t avail_bytes = slab_bytes > header_end ? (slab_bytes - header_end) : 0;
+
+    auto* chunk = new (mem) SlabChunk{};
+    chunk->next = nullptr;
+    chunk->size = slab_bytes;
+    chunk->slots_start = reinterpret_cast<std::uintptr_t>(cur);
+    chunk->slot_size = static_cast<std::uint32_t>(slot_size);
+    chunk->slot_count = static_cast<std::uint32_t>(avail_bytes >> slot_shift);
+    chunk->slot_shift = slot_shift;
+    chunk->write_watch = has_ww;
+    chunk->is_leaf_slab = leaf_pool;
+    chunks_.push(chunk);
 
     AllocHeader* first_batch = nullptr;
     std::uint16_t first_count = 0;
@@ -589,7 +688,8 @@ AllocHeader* SlabAllocator::refill_class_batch(std::uint8_t size_class,
     tlab->counts[size_class] = new_count;
 
     // Spill one batch back to central transfer cache when TLAB hits 2x batch capacity.
-    const std::uint16_t batch_cap = static_cast<std::uint16_t>(kTlabBatchSizes[size_class]);
+    const std::uint16_t batch_cap =
+        static_cast<std::uint16_t>(kTlabBatchSizes[base_size_class(size_class)]);
     if (new_count >= static_cast<std::uint16_t>(batch_cap * 2)) {
         AllocHeader* spill_head = tlab->heads[size_class];
         AllocHeader* tail = spill_head;
@@ -610,7 +710,10 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
                                      std::uint32_t* out_shard) noexcept {
     const std::size_t eff_align = effective_alignment(alignment);
     const std::size_t required = total_required_bytes(size, eff_align);
-    const std::uint8_t size_class = select_size_class(required);
+    std::uint8_t size_class = select_size_class(required);
+    if (size_class < kNumSizeClasses && is_leaf_descriptor(desc)) {
+        size_class = static_cast<std::uint8_t>(size_class + kNumSizeClasses);
+    }
 
     // Single TLS lookup per allocation (eliminates multiple emutls calls on macOS).
     ThreadSlabCache* tlab = get_tlab();
@@ -621,9 +724,10 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
     void* block = nullptr;
     std::size_t block_size = 0;
     bool hit_slow_path = false;
+    bool large_write_watch = false;
 
-    if (size_class < kNumSizeClasses) {
-        block_size = kClassSizes[size_class];
+    if (size_class < kTotalSmallClasses) {
+        block_size = kClassSizes[base_size_class(size_class)];
         if (tlab != nullptr && tlab->owner == this && tlab->owner_gen == generation_) {
             AllocHeader* slot = tlab->heads[size_class];
             if (slot != nullptr) {
@@ -639,7 +743,19 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
     } else {
         hit_slow_path = true;
         block_size = round_up_page(required);
+#if defined(_WIN32)
+        if (!is_leaf_descriptor(desc)) {
+            block = vm_alloc_watch(block_size, large_write_watch);
+        } else {
+            block = vm_alloc(block_size);
+        }
+#else
         block = vm_alloc(block_size);
+#endif
+        if (block != nullptr) {
+            record_vm_bounds(block, block_size);
+            vm_advise_hugepage(block, block_size);
+        }
     }
 
     if (block == nullptr) {
@@ -655,13 +771,31 @@ AllocHeader* SlabAllocator::allocate(std::size_t size,
         std::memset(payload, 0, size);
     }
 
+    std::uint8_t final_size_class = size_class;
+    if (large_write_watch) {
+        final_size_class = kLargeWriteWatchClass;
+    } else if (size_class >= kTotalSmallClasses &&
+               is_leaf_descriptor(desc) &&
+               block_size >= kDontForkMinBlockBytes) {
+        const std::size_t ps = get_page_size();
+        const std::uintptr_t df_start = align_up(payload_start, ps);
+        const std::uintptr_t block_end = base + block_size;
+        if (block_end > df_start && (block_end - df_start) >= ps) {
+            const std::size_t df_len = block_end - df_start;
+            if (vm_mark_dontfork(reinterpret_cast<void*>(df_start), df_len)) {
+                final_size_class = kLargeDontForkClass;
+                dontfork_bytes_.fetch_add(df_len, std::memory_order_relaxed);
+            }
+        }
+    }
+
     auto* hdr = static_cast<AllocHeader*>(block);
     hdr->magic = AllocHeader::kMagic;
     hdr->desc = desc;
     hdr->payload = payload;
     hdr->payload_size = size;
     hdr->block_size = block_size;
-    hdr->size_class = size_class;
+    hdr->size_class = final_size_class;
     // Relaxed: published to the collector with acq_rel via intake_shards_.push().
     hdr->state.store(static_cast<std::uint8_t>(AllocState::Active), std::memory_order_relaxed);
     hdr->reserved_flags = 0;
@@ -708,6 +842,21 @@ void SlabAllocator::deallocate(AllocHeader* hdr) noexcept {
 
     const std::size_t block_size = hdr->block_size;
     const std::uint8_t size_class = hdr->size_class;
+    void* saved_payload = hdr->payload;
+
+    if (size_class == kLargeDontForkClass && saved_payload != nullptr) {
+        const std::size_t ps = get_page_size();
+        const std::uintptr_t df_start = align_up(reinterpret_cast<std::uintptr_t>(saved_payload), ps);
+        const std::uintptr_t block_end = reinterpret_cast<std::uintptr_t>(hdr) + block_size;
+        if (block_end > df_start && (block_end - df_start) >= ps) {
+            const std::size_t df_len = block_end - df_start;
+            std::size_t prev = dontfork_bytes_.load(std::memory_order_relaxed);
+            while (prev >= df_len &&
+                   !dontfork_bytes_.compare_exchange_weak(
+                       prev, prev - df_len, std::memory_order_relaxed)) {
+            }
+        }
+    }
 
     // Clear magic before freeing so stale back-pointers can never masquerade as live headers.
     hdr->magic = 0;
@@ -727,9 +876,10 @@ void SlabAllocator::deallocate(AllocHeader* hdr) noexcept {
         overflow_stripe_.count.fetch_sub(1, std::memory_order_relaxed);
     }
 
-    if (size_class < kNumSizeClasses) {
+    if (size_class < kTotalSmallClasses) {
         if (bound) {
-            const std::uint16_t batch_cap = static_cast<std::uint16_t>(kTlabBatchSizes[size_class]);
+            const std::uint16_t batch_cap =
+                static_cast<std::uint16_t>(kTlabBatchSizes[base_size_class(size_class)]);
             const std::uint16_t cur_count = tlab->counts[size_class];
             if (cur_count + 1 < static_cast<std::uint16_t>(batch_cap * 2)) {
                 hdr->free_next = tlab->heads[size_class];

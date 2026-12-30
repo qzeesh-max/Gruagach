@@ -168,6 +168,11 @@ public:
         }
     }
 
+    // Read-only acquire load of head for append-only lists walked concurrently.
+    Node* peek_acquire() const noexcept {
+        return unpack_ptr(head_.load(std::memory_order_acquire));
+    }
+
     // Read-only head inspection safe only when all mutators are quiesced
     // (such as inside a forked snapshot child process).
     Node* peek_unsafe() const noexcept {

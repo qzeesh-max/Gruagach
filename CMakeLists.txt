@@ -77,6 +77,7 @@ gruagach_add_test(test_gc_exit_drain tests/test_gc_exit_drain.cpp)
 gruagach_add_test(test_gc_logging tests/test_gc_logging.cpp)
 gruagach_add_test(test_gc_destruction_order tests/test_gc_destruction_order.cpp)
 gruagach_add_test(test_gc_auto_trigger tests/test_gc_auto_trigger.cpp)
+gruagach_add_test(test_gc_generational tests/test_gc_generational.cpp)
 
 add_executable(gruagach_demo examples/demo.cpp)
 target_link_libraries(gruagach_demo PRIVATE gruagach)

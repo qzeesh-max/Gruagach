@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <compare>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 namespace gruagach {
@@ -11,6 +13,20 @@ namespace detail {
 
 struct ManagedPtrAnnotation {};
 inline constexpr ManagedPtrAnnotation managed_ptr_annotation{};
+
+inline constexpr std::size_t kCardShift = 9;              // 512 bytes per card
+inline constexpr std::size_t kCardTableSize = 1u << 18;   // 256 KB folded card table
+inline constexpr std::size_t kCardTableMask = kCardTableSize - 1u;
+
+alignas(64) inline std::atomic<std::uint8_t> g_card_table[kCardTableSize]{};
+
+inline void mark_card_for_slot(const void* slot_addr) noexcept {
+    const std::size_t idx =
+        (reinterpret_cast<std::uintptr_t>(slot_addr) >> kCardShift) & kCardTableMask;
+    if (g_card_table[idx].load(std::memory_order_relaxed) == 0) {
+        g_card_table[idx].store(1, std::memory_order_relaxed);
+    }
+}
 
 }  // namespace detail
 
@@ -28,14 +44,39 @@ public:
 
     constexpr GcPtr() noexcept = default;
     constexpr GcPtr(std::nullptr_t) noexcept : ptr_(nullptr) {}
-    constexpr explicit GcPtr(T* ptr) noexcept : ptr_(ptr) {}
+    constexpr explicit GcPtr(T* ptr) noexcept : ptr_(ptr) {
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
+    }
 
     template <typename U>
         requires std::convertible_to<U*, T*>
-    constexpr GcPtr(const GcPtr<U>& other) noexcept : ptr_(other.get()) {}
+    constexpr GcPtr(const GcPtr<U>& other) noexcept : ptr_(other.get()) {
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
+    }
 
-    constexpr GcPtr(const GcPtr&) noexcept = default;
-    constexpr GcPtr(GcPtr&&) noexcept = default;
+    constexpr GcPtr(const GcPtr& other) noexcept : ptr_(other.ptr_) {
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
+    }
+
+    constexpr GcPtr(GcPtr&& other) noexcept : ptr_(other.ptr_) {
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
+    }
 
     constexpr GcPtr& operator=(std::nullptr_t) noexcept {
         ptr_ = nullptr;
@@ -44,6 +85,11 @@ public:
 
     constexpr GcPtr& operator=(T* ptr) noexcept {
         ptr_ = ptr;
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
         return *this;
     }
 
@@ -51,11 +97,33 @@ public:
         requires std::convertible_to<U*, T*>
     constexpr GcPtr& operator=(const GcPtr<U>& other) noexcept {
         ptr_ = other.get();
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
         return *this;
     }
 
-    constexpr GcPtr& operator=(const GcPtr&) noexcept = default;
-    constexpr GcPtr& operator=(GcPtr&&) noexcept = default;
+    constexpr GcPtr& operator=(const GcPtr& other) noexcept {
+        ptr_ = other.ptr_;
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
+        return *this;
+    }
+
+    constexpr GcPtr& operator=(GcPtr&& other) noexcept {
+        ptr_ = other.ptr_;
+        if !consteval {
+            if (ptr_ != nullptr) {
+                detail::mark_card_for_slot(&ptr_);
+            }
+        }
+        return *this;
+    }
 
     [[nodiscard]] constexpr T* get() const noexcept { return ptr_; }
     [[nodiscard]] constexpr T* operator->() const noexcept { return ptr_; }

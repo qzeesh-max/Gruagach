@@ -15,6 +15,8 @@
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 
 namespace gruagach {
 
@@ -37,6 +39,8 @@ struct CollectorConfig {
     std::size_t auto_collect_threshold_bytes = 0;  // Legacy shorthand: if > 0 and auto_mode == Disabled, enables Async with this min_heap_bytes
     bool drain_on_exit = true;
     bool ordered_destruction = true;
+    bool enable_generational_minor_gc = false;
+    std::uint32_t minor_cycles_per_major = 4;
 
     // Automatic GC triggering & pacing parameters.
     AutoCollectMode auto_mode = AutoCollectMode::Disabled;
@@ -65,6 +69,7 @@ struct CollectionStats {
     static constexpr std::size_t kAgeBuckets = kGcAgeBuckets;
 
     std::uint64_t cycle_id = 0;
+    bool is_minor_gc = false;
     GcTriggerCause trigger_cause = GcTriggerCause::ManualSync;
     MemoryPressureLevel pressure_level = MemoryPressureLevel::Normal;
     std::size_t next_trigger_bytes = 0;
@@ -123,11 +128,19 @@ public:
     // calling (main) process before returning.
     CollectionStats collect();
 
+    // Runs a synchronous generational Minor GC (scans only Young generation plus
+    // dirty card-table Old->Young remembered-set entries). Falls back to Major
+    // GC automatically if no Old generation has been promoted yet.
+    CollectionStats collect_minor();
+
     // Captures a quick STW snapshot, forks a child tracer, immediately resumes
     // peer threads, and spawns a lightweight reaper thread to enqueue dead
     // objects onto the lock-free pending_deletes_ Treiber stack.
     // Call wait_for_collection() and process_deletes() on the main process.
     bool collect_async();
+
+    // Asynchronous generational Minor GC variant of collect_async().
+    bool collect_minor_async();
 
     // Joins the async reaper thread if an async collection is in flight.
     void wait_for_collection();
@@ -162,6 +175,14 @@ public:
 
     std::uint64_t total_bytes_allocated() const noexcept {
         return allocator_.total_bytes_allocated();
+    }
+
+    std::size_t dontfork_bytes() const noexcept {
+        return allocator_.dontfork_bytes();
+    }
+
+    std::size_t slab_chunk_count() const noexcept {
+        return allocator_.slab_chunk_count();
     }
 
     // Lock-free explicit root registration.
@@ -203,20 +224,27 @@ private:
         std::uint16_t tenuring_threshold = 4;
         GcTriggerCause cause = GcTriggerCause::ManualSync;
         bool is_async = false;
+        bool is_minor = false;
         bool valid = false;
     };
 
-    CollectionStats collect_with_cause(GcTriggerCause cause);
-    bool collect_async_with_cause(GcTriggerCause cause);
-    ForkCycle start_fork_cycle(bool is_async, GcTriggerCause cause) noexcept;
+    CollectionStats collect_with_cause(GcTriggerCause cause, bool is_minor = false);
+    bool collect_async_with_cause(GcTriggerCause cause, bool is_minor = false);
+    ForkCycle start_fork_cycle(bool is_async, GcTriggerCause cause, bool is_minor) noexcept;
     std::size_t splice_adopted_locked(AllocHeader* adopted) noexcept;
     void unlink_locked(AllocHeader* hdr) noexcept;
+    void promote_young_to_old_locked(std::uint32_t new_cutoff) noexcept;
+    void track_special_locked(AllocHeader* hdr) noexcept;
+    void untrack_special_locked(AllocHeader* hdr) noexcept;
+    void clear_special_locked() noexcept;
     CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
     std::size_t process_deletes_impl(bool emit_log,
                                      std::uint64_t* out_delete_us,
                                      std::size_t max_count = 0) noexcept;
     std::size_t drain_all_impl(bool is_exit) noexcept;
-    void destroy_and_deallocate_batch(AllocHeader** headers, std::size_t count) noexcept;
+    void destroy_and_deallocate_batch(AllocHeader** headers,
+                                      std::size_t count,
+                                      bool preordered = false) noexcept;
     std::uint64_t uptime_us() const noexcept;
 
     // Automatic triggering & adaptive pacing helpers (slow path only).
@@ -236,8 +264,23 @@ private:
     [[gnu::noinline]] void run_child_collector(int write_fd,
                                                AllocHeader* const* adopted_shards,
                                                std::size_t shard_count,
+                                               const SlabChunk* chunks_head,
                                                std::uint64_t cycle_id,
-                                               std::uint16_t tenuring_threshold) const noexcept;
+                                               std::uint16_t tenuring_threshold,
+                                               bool is_minor,
+                                               std::uint32_t old_cutoff) const noexcept;
+#else
+    void win_track_special_locked(AllocHeader* hdr) noexcept;
+    void win_untrack_special_locked(AllocHeader* hdr) noexcept;
+    void win_clear_special_locked() noexcept;
+    void* start_win_cycle(bool is_async,
+                          GcTriggerCause cause,
+                          bool is_minor,
+                          std::uintptr_t self_sp_floor,
+                          std::uint64_t start_us) noexcept;
+    [[gnu::noinline]] CollectionStats run_win_concurrent_cycle(void* raw_state,
+                                                               bool is_async,
+                                                               std::uintptr_t self_sp_floor) noexcept;
 #endif
 
     struct alignas(64) IntakeShard {
@@ -255,7 +298,25 @@ private:
     TreiberStack<AllocHeader, &AllocHeader::delete_next> pending_deletes_{};
 
     std::mutex track_mutex_{};
-    AllocHeader* track_head_ = nullptr;
+    AllocHeader* young_track_head_ = nullptr;
+    AllocHeader* young_track_tail_ = nullptr;
+    AllocHeader* old_track_head_ = nullptr;
+    std::uint32_t old_gen_cutoff_cycle_ = 0;
+    std::uint32_t minor_cycles_since_major_ = 0;
+    std::vector<AllocHeader*> large_objs_{};
+    std::unordered_map<AllocHeader*, std::size_t> large_idx_{};
+    std::vector<AllocHeader*> unbarriered_objs_{};
+    std::unordered_map<AllocHeader*, std::size_t> unbarriered_idx_{};
+#if defined(_WIN32)
+    std::vector<AllocHeader*> win_dyn_objs_{};
+    std::unordered_map<AllocHeader*, std::size_t> win_dyn_idx_{};
+    std::vector<AllocHeader*> win_large_ww_objs_{};
+    std::unordered_map<AllocHeader*, std::size_t> win_large_ww_idx_{};
+    std::size_t win_non_ww_large_count_ = 0;
+    bool win_tracking_degraded_ = false;
+    std::size_t win_prev_roots_cap_ = 2048;
+    std::size_t win_prev_dyn_edges_cap_ = 256;
+#endif
 
     std::array<std::atomic<void**>, kMaxExplicitRoots> explicit_roots_{};
 
@@ -298,6 +359,8 @@ private:
     std::atomic<std::uint64_t> cached_rss_bytes_{0};
     std::atomic<std::uint32_t> memory_pressure_poll_ms_{250};
     std::atomic<bool> enable_os_memory_pressure_{false};
+    std::atomic<bool> enable_generational_minor_gc_{false};
+    std::atomic<std::uint32_t> minor_cycles_per_major_{4};
     std::atomic<std::uint32_t> pressure_warning_avail_percent_{15};
     std::atomic<std::uint32_t> pressure_critical_avail_percent_{5};
 

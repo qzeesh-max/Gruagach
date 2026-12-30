@@ -69,4 +69,9 @@ void resume_and_cleanup(SnapshotSession& session) noexcept;
 // Discovers writable DATA/BSS/common ranges of the main executable image.
 std::size_t discover_global_ranges(MemoryRange* out, std::size_t max_ranges) noexcept;
 
+// Caches the calling thread's stack bounds in a lock-free registry on Linux so
+// STW snapshotting skips /proc/self/maps regardless of VMA count. No-op on other OSes.
+void register_current_thread_stack() noexcept;
+void unregister_current_thread_stack() noexcept;
+
 }  // namespace gruagach

@@ -469,6 +469,89 @@ int main() {
     gc.collect();
     CHECK(g_wrong_pid.load() == 0);
 
+    // 11. Stage 3: Large leaf MADV_DONTFORK / VM_INHERIT_NONE isolation + safety.
+    {
+        struct Leaf256K {
+            std::byte data[256 * 1024];
+        };
+        struct alignas(65536) AlignedLeaf256K {
+            std::byte data[256 * 1024];
+        };
+        struct TinyChild {
+            int id = 0;
+            explicit TinyChild(int v) : id(v) {}
+        };
+        struct NonLeaf256K {
+            GC_PTR(TinyChild) ref;
+            std::byte data[256 * 1024];
+        };
+        struct Stage3Holder {
+            GC_PTR(Leaf256K) leaf;
+            GC_PTR(AlignedLeaf256K) aleaf;
+            GC_PTR(NonLeaf256K) non_leaf;
+            GC_MANAGED void* untyped = nullptr;
+        };
+
+        gc.drain_all();
+        CHECK(gc.dontfork_bytes() == 0);
+
+        {
+            gruagach::GcRoot<Stage3Holder> holder(GC_NEW(Stage3Holder));
+            auto* leaf = GC_NEW(Leaf256K);
+            auto* aleaf = GC_NEW(AlignedLeaf256K);
+            CHECK(reinterpret_cast<std::uintptr_t>(aleaf) % 65536 == 0);
+            auto* nleaf = GC_NEW(NonLeaf256K);
+            auto* child = GC_NEW(TinyChild, 999);
+            nleaf->ref = child;
+            void* untyped = operator new(256 * 1024, gruagach::gc_untyped);
+
+            holder->leaf = leaf;
+            holder->aleaf = aleaf;
+            holder->non_leaf = nleaf;
+            holder->untyped = untyped;
+
+            const std::size_t df = gc.dontfork_bytes();
+#if defined(__linux__) || defined(__APPLE__)
+            // Both leaf and over-aligned leaf must be excluded from fork inheritance.
+            // Neither NonLeaf256K nor gc_untyped may be counted.
+            CHECK(df >= 400 * 1024 && df <= 600 * 1024);
+#else
+            CHECK(df == 0);
+#endif
+            // Concurrent tail-page mutation while forked child traces.
+            CHECK(gc.collect_async());
+            for (std::size_t off = 0; off < sizeof(leaf->data); off += 4096) {
+                leaf->data[off] = std::byte{0x5A};
+                aleaf->data[off] = std::byte{0xA5};
+            }
+            gc.wait_for_collection();
+            gc.process_deletes();
+            CHECK(nleaf->ref != nullptr && nleaf->ref->id == 999);
+        }
+
+        scrub_stack();
+        gc.drain_all();
+        CHECK(gc.dontfork_bytes() == 0);
+    }
+
+    // 12. Stage 3: Adaptive geometric slab growth (256KB -> 512KB -> 1MB -> 2MB).
+    {
+        struct SlabItem {
+            std::uint64_t x[8]{};
+        };
+        const std::size_t before_chunks = gc.slab_chunk_count();
+        // ~10 MB of 128B slots (80,000 objects) would take 40+ fixed 256 KB slabs.
+        // With geometric growth it takes far fewer (<= 16).
+        for (int i = 0; i < 80'000; ++i) {
+            volatile auto* p = GC_NEW(SlabItem);
+            (void)p;
+        }
+        const std::size_t added = gc.slab_chunk_count() - before_chunks;
+        CHECK(added <= 16);
+        scrub_stack();
+        gc.drain_all();
+    }
+
     std::printf("test_gc_complex PASSED\n");
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "gruagach/gc_log.hpp"
+#include "gruagach/thread_snapshot.hpp"
 
 #include <cctype>
 #include <cstdarg>
@@ -502,6 +503,11 @@ void AsyncGcLogger::emit_record(const GcLogConfig& cfg, const GcLogRecord& rec) 
 }
 
 void AsyncGcLogger::worker_loop() noexcept {
+    struct StackRegGuard {
+        StackRegGuard() noexcept { register_current_thread_stack(); }
+        ~StackRegGuard() noexcept { unregister_current_thread_stack(); }
+    } stack_reg_guard;
+
     std::size_t pos = 0;
     std::uint64_t reported_dropped = 0;
 

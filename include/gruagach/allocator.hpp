@@ -21,6 +21,9 @@ enum class AllocState : std::uint8_t {
 
 struct alignas(16) AllocHeader {
     static constexpr std::uint64_t kMagic = 0x4752554147414348ULL;  // "GRUAGACH"
+    static constexpr std::uint16_t kFlagPreordered = 0x0001u;
+    static constexpr std::uint16_t kFlagCycleContinue = 0x0002u;
+    static constexpr std::uint16_t kFlagTracked = 0x0004u;
 
     std::uint64_t magic = kMagic;
     const TypeDescriptor* desc = nullptr;
@@ -46,6 +49,12 @@ static_assert(sizeof(AllocHeader) == 96, "AllocHeader must fit in 96 bytes witho
 struct SlabChunk {
     SlabChunk* next = nullptr;
     std::size_t size = 0;
+    std::uintptr_t slots_start = 0;
+    std::uint32_t slot_size = 0;
+    std::uint32_t slot_count = 0;
+    std::uint8_t slot_shift = 0;
+    bool write_watch = false;
+    bool is_leaf_slab = false;
 };
 
 // Lock-free mmap-backed slab allocator with per-thread slab caches (TLABs),
@@ -54,8 +63,22 @@ struct SlabChunk {
 class SlabAllocator {
 public:
     static constexpr std::size_t kNumSizeClasses = 8;
-    static constexpr std::uint8_t kLargeClass = static_cast<std::uint8_t>(kNumSizeClasses);
-    static constexpr std::size_t kSlabSize = 256 * 1024;
+    // Separate zero-pointer (leaf/noscan) small slabs on all platforms so leaf
+    // objects skip BFS worklist pushes, card-table scans, and MEM_WRITE_WATCH.
+    static constexpr std::size_t kTotalSmallClasses = kNumSizeClasses * 2;
+    static constexpr std::uint8_t kLargeClass = static_cast<std::uint8_t>(kTotalSmallClasses);
+    static constexpr std::uint8_t kLargeDontForkClass = static_cast<std::uint8_t>(kTotalSmallClasses + 1);
+    static constexpr std::uint8_t kLargeWriteWatchClass = static_cast<std::uint8_t>(kTotalSmallClasses + 2);
+    static constexpr bool is_small_class(std::uint8_t sc) noexcept {
+        return sc < kTotalSmallClasses;
+    }
+    static constexpr std::uint8_t base_size_class(std::uint8_t sc) noexcept {
+        return sc < kNumSizeClasses ? sc : static_cast<std::uint8_t>(sc - kNumSizeClasses);
+    }
+    static constexpr std::size_t kMinSlabSize = 256 * 1024;
+    static constexpr std::size_t kSlabSize = kMinSlabSize;
+    static constexpr std::size_t kMaxSlabSize = 2 * 1024 * 1024;
+    static constexpr std::size_t kDontForkMinBlockBytes = 64 * 1024;
     static constexpr std::size_t kNumDirectStatSlots = 64;
     static constexpr std::uint32_t kInvalidSlot = ~std::uint32_t{0};
     static constexpr std::uint32_t kAllocSlowPathFlag = 0x80000000u;
@@ -103,6 +126,21 @@ public:
     std::size_t bytes_allocated() const noexcept;
     std::size_t alloc_count() const noexcept;
     std::uint64_t total_bytes_allocated() const noexcept;
+    std::size_t dontfork_bytes() const noexcept {
+        return dontfork_bytes_.load(std::memory_order_relaxed);
+    }
+    std::size_t slab_chunk_count() const noexcept {
+        return slab_chunk_count_.load(std::memory_order_relaxed);
+    }
+    const SlabChunk* slab_chunks_head() const noexcept {
+        return chunks_.peek_acquire();
+    }
+    std::uintptr_t min_vm_addr() const noexcept {
+        return min_vm_addr_.load(std::memory_order_acquire);
+    }
+    std::uintptr_t max_vm_addr() const noexcept {
+        return max_vm_addr_.load(std::memory_order_acquire);
+    }
 
 private:
     friend struct ThreadSlabCache;
@@ -123,11 +161,17 @@ private:
     AllocHeader* refill_class_batch(std::uint8_t size_class, std::uint16_t& out_count) noexcept;
     AllocHeader* pop_small_slot_slow(ThreadSlabCache* tlab, std::uint8_t size_class) noexcept;
     void push_small_slot_slow(ThreadSlabCache* tlab, std::uint8_t size_class, AllocHeader* hdr) noexcept;
+    void record_vm_bounds(void* ptr, std::size_t bytes) noexcept;
 
-    std::array<TreiberStack<AllocHeader, &AllocHeader::batch_next>, kNumSizeClasses> central_batches_{};
+    std::array<TreiberStack<AllocHeader, &AllocHeader::batch_next>, kTotalSmallClasses> central_batches_{};
     TreiberStack<SlabChunk, &SlabChunk::next> chunks_{};
     std::array<DirectStatSlot, kNumDirectStatSlots> direct_stats_{};
     StatStripe overflow_stripe_{};
+    std::array<std::atomic<std::uint32_t>, kTotalSmallClasses> slabs_per_class_{};
+    std::atomic<std::size_t> dontfork_bytes_{0};
+    std::atomic<std::size_t> slab_chunk_count_{0};
+    std::atomic<std::uintptr_t> min_vm_addr_{~std::uintptr_t{0}};
+    std::atomic<std::uintptr_t> max_vm_addr_{0};
 
     std::uint32_t slot_idx_ = kInvalidSlot;
     std::uint64_t generation_ = 0;

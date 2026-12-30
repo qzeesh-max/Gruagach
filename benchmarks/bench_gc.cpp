@@ -1518,6 +1518,369 @@ AutoMtResult bench_auto_mt_churn(gruagach::Collector& gc, int threads) {
     };
 }
 
+struct HighVmaStwResult {
+    std::size_t vma_objects = 0;
+    int bg_threads = 0;
+    int cycles = 0;
+    double suspend_p50_us = 0.0;
+    double stw_p50_us = 0.0;
+    double stw_p95_us = 0.0;
+    double stw_max_us = 0.0;
+};
+
+struct OrderedDeleteResult {
+    std::size_t chain_len = 0;
+    int rounds = 0;
+    double delete_p50_ms = 0.0;
+    double delete_min_ms = 0.0;
+    double delete_max_ms = 0.0;
+    std::size_t deleted_objects = 0;
+};
+
+struct LeafBuf1M {
+    std::byte data[1024 * 1024];
+    explicit LeafBuf1M(std::byte v = std::byte{1}) { data[0] = v; }
+};
+
+struct LeafHolder {
+    GC_MANAGED std::vector<LeafBuf1M*> bufs;
+};
+
+struct SmallHolder {
+    GC_MANAGED std::vector<SmallObj*> items;
+};
+
+struct LargeLeafRssResult {
+    std::size_t buf_count = 0;
+    std::size_t total_mb = 0;
+    int cycles = 0;
+    double fork_p50_us = 0.0;
+    double stw_p50_us = 0.0;
+    double stw_max_us = 0.0;
+    double cow_mutate_p50_us = 0.0;
+    double dontfork_mb = 0.0;
+    std::size_t small_live_objs = 0;
+    double small_alloc_ms = 0.0;
+    double small_stw_p50_us = 0.0;
+    std::size_t slab_chunks_after_small = 0;
+};
+
+LargeLeafRssResult bench_large_leaf_rss(gruagach::Collector& gc) {
+    constexpr std::size_t kBufCount = 256;
+    constexpr int kCycles = 5;
+    constexpr std::size_t kPage = 4096;
+
+    gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    {
+        gruagach::GcRoot<LeafHolder> holder(GC_NEW(LeafHolder));
+        holder->bufs.reserve(kBufCount);
+        for (std::size_t i = 0; i < kBufCount; ++i) {
+            auto* b = GC_NEW(LeafBuf1M, std::byte{static_cast<unsigned char>(i & 0xFF)});
+            // Touch every 4 KB page so all 256 MB are resident and mapped in page tables.
+            for (std::size_t off = 0; off < sizeof(b->data); off += kPage) {
+                b->data[off] = static_cast<std::byte>((i + off) & 0xFF);
+            }
+            holder->bufs.push_back(b);
+        }
+
+        // Warmup cycle.
+        gc.collect_async();
+        gc.wait_for_collection();
+        gc.process_deletes();
+
+        std::vector<double> forks;
+        std::vector<double> stws;
+        std::vector<double> cow_muts;
+        forks.reserve(kCycles);
+        stws.reserve(kCycles);
+        cow_muts.reserve(kCycles);
+
+        for (int c = 0; c < kCycles; ++c) {
+            gc.collect_async();
+            // Mutate 1,000 pages immediately while forked child is still tracing concurrently!
+            const auto m0 = Clock::now();
+            for (std::size_t k = 0; k < 1000; ++k) {
+                LeafBuf1M* b = holder->bufs[(k * 17 + static_cast<std::size_t>(c)) % kBufCount];
+                const std::size_t off = ((k * 37) % (sizeof(b->data) / kPage)) * kPage;
+                b->data[off] = static_cast<std::byte>((c + k) & 0xFF);
+            }
+            const auto m1 = Clock::now();
+            cow_muts.push_back(elapsed_us(m0, m1));
+
+            gc.wait_for_collection();
+            const auto st = gc.last_stats();
+            forks.push_back(static_cast<double>(st.fork_us));
+            stws.push_back(static_cast<double>(st.stw_pause_us));
+            gc.process_deletes();
+        }
+
+        const double dontfork_mb = static_cast<double>(gc.dontfork_bytes()) / (1024.0 * 1024.0);
+        gc.wait_for_collection();
+        gc.drain_all();
+
+        // [16b] Small-heap adaptive slab scaling (200k x 64B payload -> 128B slots = ~25 MB).
+        constexpr std::size_t kSmallLive = 200'000;
+        const std::size_t chunks_before = gc.slab_chunk_count();
+        gruagach::GcRoot<SmallHolder> sholder(GC_NEW(SmallHolder));
+        sholder->items.reserve(kSmallLive);
+        const auto s0 = Clock::now();
+        for (std::size_t i = 0; i < kSmallLive; ++i) {
+            sholder->items.push_back(GC_NEW(SmallObj, i));
+        }
+        const auto s1 = Clock::now();
+        const double small_alloc_ms = elapsed_ms(s0, s1);
+        const std::size_t chunks_added = gc.slab_chunk_count() - chunks_before;
+
+        std::vector<double> small_stws;
+        for (int c = 0; c < 3; ++c) {
+            gc.collect_async();
+            gc.wait_for_collection();
+            small_stws.push_back(static_cast<double>(gc.last_stats().stw_pause_us));
+            gc.process_deletes();
+        }
+
+        gc.wait_for_collection();
+        gc.drain_all();
+
+        return LargeLeafRssResult{
+            .buf_count = kBufCount,
+            .total_mb = kBufCount,
+            .cycles = kCycles,
+            .fork_p50_us = percentile(forks, 0.50),
+            .stw_p50_us = percentile(stws, 0.50),
+            .stw_max_us = percentile(stws, 1.00),
+            .cow_mutate_p50_us = percentile(cow_muts, 0.50),
+            .dontfork_mb = dontfork_mb,
+            .small_live_objs = kSmallLive,
+            .small_alloc_ms = small_alloc_ms,
+            .small_stw_p50_us = percentile(small_stws, 0.50),
+            .slab_chunks_after_small = chunks_added,
+        };
+    }
+}
+
+HighVmaStwResult bench_high_vma_stw(gruagach::Collector& gc) {
+    constexpr std::size_t kLargeCount = 2048;
+    constexpr int kBgThreads = 2;
+    constexpr int kCycles = 10;
+
+    gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    std::vector<LargeObj*> large_objs;
+    large_objs.reserve(kLargeCount);
+    for (std::size_t i = 0; i < kLargeCount; ++i) {
+        large_objs.push_back(GC_NEW(LargeObj, std::byte{static_cast<unsigned char>(i & 0xFF)}));
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ready{0};
+    std::vector<std::thread> bg;
+    bg.reserve(kBgThreads);
+    for (int t = 0; t < kBgThreads; ++t) {
+        bg.emplace_back([&]() {
+            volatile auto* p = GC_NEW(SmallObj, 1);
+            (void)p;
+            ready.fetch_add(1, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kBgThreads) {
+        std::this_thread::yield();
+    }
+
+    // Warmup cycle.
+    gc.collect_async();
+    gc.wait_for_collection();
+    gc.process_deletes();
+
+    std::vector<double> suspends;
+    std::vector<double> stws;
+    suspends.reserve(kCycles);
+    stws.reserve(kCycles);
+    for (int i = 0; i < kCycles; ++i) {
+        gc.collect_async();
+        gc.wait_for_collection();
+        const auto st = gc.last_stats();
+        suspends.push_back(static_cast<double>(st.suspend_us));
+        stws.push_back(static_cast<double>(st.stw_pause_us));
+        gc.process_deletes();
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& th : bg) {
+        th.join();
+    }
+    do_not_optimize(large_objs.data());
+    large_objs.clear();
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    return HighVmaStwResult{
+        .vma_objects = kLargeCount,
+        .bg_threads = kBgThreads,
+        .cycles = kCycles,
+        .suspend_p50_us = percentile(suspends, 0.50),
+        .stw_p50_us = percentile(stws, 0.50),
+        .stw_p95_us = percentile(stws, 0.95),
+        .stw_max_us = percentile(stws, 1.00),
+    };
+}
+
+[[gnu::noinline]] void make_dead_link_chain(std::size_t n) {
+    LinkNode* head = nullptr;
+    for (std::size_t i = 0; i < n; ++i) {
+        auto* node = GC_NEW(LinkNode);
+        node->next = head;
+        head = node;
+    }
+    do_not_optimize(head);
+}
+
+[[gnu::noinline]] void bench_scrub_stack() {
+    volatile std::uintptr_t buf[2048]{};
+    asm volatile("" : : "r"(buf) : "memory");
+#if defined(__aarch64__)
+    asm volatile(
+        "mov x1, xzr\nmov x2, xzr\nmov x3, xzr\nmov x4, xzr\n"
+        "mov x5, xzr\nmov x6, xzr\nmov x7, xzr\nmov x8, xzr\n"
+        "mov x9, xzr\nmov x10, xzr\nmov x11, xzr\nmov x12, xzr\n"
+        "mov x13, xzr\nmov x14, xzr\nmov x15, xzr\nmov x16, xzr\n"
+        "mov x17, xzr\n"
+        : : : "x1","x2","x3","x4","x5","x6","x7","x8","x9",
+              "x10","x11","x12","x13","x14","x15","x16","x17","memory");
+#endif
+}
+
+OrderedDeleteResult bench_ordered_delete_dispatch(gruagach::Collector& gc) {
+    constexpr std::size_t kChainLen = 20'000;
+    constexpr int kRounds = 3;
+
+    auto cfg = make_manual_bench_cfg();
+    cfg.ordered_destruction = true;
+    gc.configure(cfg);
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    std::vector<double> del_ms;
+    del_ms.reserve(kRounds);
+    std::size_t last_deleted = 0;
+
+    for (int r = 0; r < kRounds; ++r) {
+        make_dead_link_chain(kChainLen);
+        bench_scrub_stack();
+        gc.collect_async();
+        gc.wait_for_collection();
+
+        const auto t0 = Clock::now();
+        const std::size_t del = gc.process_deletes();
+        const auto t1 = Clock::now();
+        del_ms.push_back(elapsed_ms(t0, t1));
+        last_deleted = del;
+        gc.drain_all();
+    }
+
+    return OrderedDeleteResult{
+        .chain_len = kChainLen,
+        .rounds = kRounds,
+        .delete_p50_ms = percentile(del_ms, 0.50),
+        .delete_min_ms = percentile(del_ms, 0.00),
+        .delete_max_ms = percentile(del_ms, 1.00),
+        .deleted_objects = last_deleted,
+    };
+}
+
+struct GenerationalBenchResult {
+    std::size_t old_live = 0;
+    std::size_t young_churn = 0;
+    int rounds = 0;
+    double major_stw_p50_us = 0.0;
+    double major_trace_p50_us = 0.0;
+    double major_total_p50_us = 0.0;
+    double minor_stw_p50_us = 0.0;
+    double minor_trace_p50_us = 0.0;
+    double minor_total_p50_us = 0.0;
+    double trace_speedup = 0.0;
+    double total_speedup = 0.0;
+};
+
+GenerationalBenchResult bench_generational_minor_vs_major(gruagach::Collector& gc) {
+    constexpr std::size_t kOldLive = 200'000;
+    constexpr std::size_t kYoungChurn = 5'000;
+    constexpr int kRounds = 5;
+
+    gc.simulate_memory_pressure(gruagach::MemoryPressureLevel::Normal, false);
+    gc.configure(make_manual_bench_cfg());
+    gc.wait_for_collection();
+    gc.drain_all();
+
+    gruagach::GcRoot<LinkNode> old_head(nullptr);
+    for (std::size_t i = 0; i < kOldLive; ++i) {
+        auto* n = GC_NEW(LinkNode);
+        n->next = old_head.get();
+        old_head = n;
+    }
+
+    // Warmup + promote all 200k LinkNodes into Old generation.
+    scrub_stack();
+    (void)gc.collect();
+
+    std::vector<double> maj_stw, maj_trace, maj_total;
+    std::vector<double> min_stw, min_trace, min_total;
+
+    for (int r = 0; r < kRounds; ++r) {
+        // Re-promote after each round so Minor GC always runs cleanly with 200k Old.
+        for (std::size_t i = 0; i < kYoungChurn; ++i) {
+            volatile auto* trash = GC_NEW(LinkNode);
+            (void)trash;
+        }
+        bench_scrub_stack();
+        const auto m_st = gc.collect_minor();
+        min_stw.push_back(static_cast<double>(m_st.stw_pause_us));
+        min_trace.push_back(static_cast<double>(m_st.trace_time_us));
+        min_total.push_back(static_cast<double>(m_st.total_time_us));
+
+        for (std::size_t i = 0; i < kYoungChurn; ++i) {
+            volatile auto* trash = GC_NEW(LinkNode);
+            (void)trash;
+        }
+        bench_scrub_stack();
+        const auto f_st = gc.collect();
+        maj_stw.push_back(static_cast<double>(f_st.stw_pause_us));
+        maj_trace.push_back(static_cast<double>(f_st.trace_time_us));
+        maj_total.push_back(static_cast<double>(f_st.total_time_us));
+    }
+
+    old_head = nullptr;
+    gc.drain_all();
+
+    const double maj_tr = percentile(maj_trace, 0.50);
+    const double min_tr = percentile(min_trace, 0.50);
+    const double maj_tot = percentile(maj_total, 0.50);
+    const double min_tot = percentile(min_total, 0.50);
+    return GenerationalBenchResult{
+        .old_live = kOldLive,
+        .young_churn = kYoungChurn,
+        .rounds = kRounds,
+        .major_stw_p50_us = percentile(maj_stw, 0.50),
+        .major_trace_p50_us = maj_tr,
+        .major_total_p50_us = maj_tot,
+        .minor_stw_p50_us = percentile(min_stw, 0.50),
+        .minor_trace_p50_us = min_tr,
+        .minor_total_p50_us = min_tot,
+        .trace_speedup = min_tr > 0.0 ? (maj_tr / min_tr) : 0.0,
+        .total_speedup = min_tot > 0.0 ? (maj_tot / min_tot) : 0.0,
+    };
+}
+
 void write_json(const std::string& path,
                 const std::vector<AllocResult>& small_alloc,
                 const std::vector<AllocResult>& large_alloc,
@@ -1532,7 +1895,11 @@ void write_json(const std::string& path,
                 const MixedWorkloadResult& mixed,
                 const std::vector<AutoFastPathResult>& auto_fp,
                 const std::vector<AutoSweepResult>& auto_sweep,
-                const AutoMtResult& auto_mt) {
+                const AutoMtResult& auto_mt,
+                const HighVmaStwResult& high_vma,
+                const OrderedDeleteResult& ord_del,
+                const LargeLeafRssResult& leaf_rss,
+                const GenerationalBenchResult& gen_res) {
     std::ofstream out(path);
     if (!out) {
         std::fprintf(stderr, "ERROR: Failed to open JSON output path: %s\n", path.c_str());
@@ -1730,6 +2097,54 @@ void write_json(const std::string& path,
     out << "    \"ops_per_sec\": " << auto_mt.ops_per_sec << ",\n";
     out << "    \"peak_heap_mb\": " << auto_mt.peak_heap_mb << ",\n";
     out << "    \"cycles\": " << auto_mt.cycles << "\n";
+    out << "  },\n";
+
+    out << "  \"high_vma_stw\": {\n";
+    out << "    \"vma_objects\": " << high_vma.vma_objects << ",\n";
+    out << "    \"bg_threads\": " << high_vma.bg_threads << ",\n";
+    out << "    \"cycles\": " << high_vma.cycles << ",\n";
+    out << "    \"suspend_p50_us\": " << high_vma.suspend_p50_us << ",\n";
+    out << "    \"stw_p50_us\": " << high_vma.stw_p50_us << ",\n";
+    out << "    \"stw_p95_us\": " << high_vma.stw_p95_us << ",\n";
+    out << "    \"stw_max_us\": " << high_vma.stw_max_us << "\n";
+    out << "  },\n";
+
+    out << "  \"ordered_delete_dispatch\": {\n";
+    out << "    \"chain_len\": " << ord_del.chain_len << ",\n";
+    out << "    \"rounds\": " << ord_del.rounds << ",\n";
+    out << "    \"delete_p50_ms\": " << ord_del.delete_p50_ms << ",\n";
+    out << "    \"delete_min_ms\": " << ord_del.delete_min_ms << ",\n";
+    out << "    \"delete_max_ms\": " << ord_del.delete_max_ms << ",\n";
+    out << "    \"deleted_objects\": " << ord_del.deleted_objects << "\n";
+    out << "  },\n";
+
+    out << "  \"large_leaf_rss\": {\n";
+    out << "    \"buf_count\": " << leaf_rss.buf_count << ",\n";
+    out << "    \"total_mb\": " << leaf_rss.total_mb << ",\n";
+    out << "    \"cycles\": " << leaf_rss.cycles << ",\n";
+    out << "    \"fork_p50_us\": " << leaf_rss.fork_p50_us << ",\n";
+    out << "    \"stw_p50_us\": " << leaf_rss.stw_p50_us << ",\n";
+    out << "    \"stw_max_us\": " << leaf_rss.stw_max_us << ",\n";
+    out << "    \"cow_mutate_p50_us\": " << leaf_rss.cow_mutate_p50_us << ",\n";
+    out << "    \"dontfork_mb\": " << leaf_rss.dontfork_mb << ",\n";
+    out << "    \"small_live_objs\": " << leaf_rss.small_live_objs << ",\n";
+    out << "    \"small_alloc_ms\": " << leaf_rss.small_alloc_ms << ",\n";
+    out << "    \"small_stw_p50_us\": " << leaf_rss.small_stw_p50_us << ",\n";
+    out << "    \"slab_chunks_after_small\": " << leaf_rss.slab_chunks_after_small << "\n";
+    out << "  },\n";
+
+    out << "  \"generational_minor_vs_major\": {\n";
+    out << "    \"old_live\": " << gen_res.old_live << ",\n";
+    out << "    \"young_churn\": " << gen_res.young_churn << ",\n";
+    out << "    \"rounds\": " << gen_res.rounds << ",\n";
+    out << "    \"major_stw_p50_us\": " << gen_res.major_stw_p50_us << ",\n";
+    out << "    \"major_trace_p50_us\": " << gen_res.major_trace_p50_us << ",\n";
+    out << "    \"major_total_p50_us\": " << gen_res.major_total_p50_us << ",\n";
+    out << "    \"minor_stw_p50_us\": " << gen_res.minor_stw_p50_us << ",\n";
+    out << "    \"minor_trace_p50_us\": " << gen_res.minor_trace_p50_us << ",\n";
+    out << "    \"minor_total_p50_us\": " << gen_res.minor_total_p50_us << ",\n";
+    out << "    \"trace_speedup\": " << gen_res.trace_speedup << ",\n";
+    out << "    \"total_speedup\": " << gen_res.total_speedup << "\n";
     out << "  }\n";
     out << "}\n";
 }
@@ -1738,9 +2153,21 @@ void write_json(const std::string& path,
 
 int main(int argc, char** argv) {
     std::string json_path;
+    bool only_stage12 = false;
+    bool only_stage3 = false;
+    bool only_stage4 = false;
+    bool only_stage5 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) {
             json_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--only-stage12") == 0) {
+            only_stage12 = true;
+        } else if (std::strcmp(argv[i], "--only-stage3") == 0) {
+            only_stage3 = true;
+        } else if (std::strcmp(argv[i], "--only-stage4") == 0) {
+            only_stage4 = true;
+        } else if (std::strcmp(argv[i], "--only-stage5") == 0) {
+            only_stage5 = true;
         }
     }
 
@@ -1750,6 +2177,86 @@ int main(int argc, char** argv) {
                 std::thread::hardware_concurrency());
 
     auto& gc = gruagach::Collector::instance();
+
+    if (only_stage5) {
+        const auto auto_fp = bench_auto_fast_path(gc);
+        std::printf("\n[11] Auto-GC Fast-Path Overhead (50,000 x 64B, median of 5):\n");
+        for (const auto& r : auto_fp) {
+            std::printf("  %-24s %6.2f ns/op (%10.0f ops/s)\n",
+                        r.label.c_str(), r.ns_per_op, r.ops_per_sec);
+        }
+
+        const auto gen_res = bench_generational_minor_vs_major(gc);
+        std::printf("\n[17] BiBOP Full Trace vs Generational Minor GC (%zu Old LinkNodes + %zu Young churn, %d rounds):\n",
+                    gen_res.old_live, gen_res.young_churn, gen_res.rounds);
+        std::printf("  Major: STW p50=%6.1f us | trace p50=%7.1f us | total p50=%7.1f us\n",
+                    gen_res.major_stw_p50_us, gen_res.major_trace_p50_us, gen_res.major_total_p50_us);
+        std::printf("  Minor: STW p50=%6.1f us | trace p50=%7.1f us | total p50=%7.1f us | speedup: trace=%.2fx total=%.2fx\n",
+                    gen_res.minor_stw_p50_us, gen_res.minor_trace_p50_us, gen_res.minor_total_p50_us,
+                    gen_res.trace_speedup, gen_res.total_speedup);
+        return 0;
+    }
+
+    if (only_stage4) {
+        const auto heap_scale = bench_heap_scaling(gc);
+        std::printf("\n[4] Forked/Concurrent GC Heap Scaling (linked list):\n");
+        for (const auto& r : heap_scale) {
+            std::printf("  %6zu live | STW p50=%6.1f us p95=%6.1f us max=%6.1f us | Total p50=%8.1f us | %10.0f obj/s\n",
+                        r.live_objects, r.stw_p50_us, r.stw_p95_us, r.stw_max_us,
+                        r.total_p50_us, r.trace_objs_per_sec);
+        }
+
+        const auto sync_async = bench_sync_vs_async(gc);
+        std::printf("\n[5] Sync vs Async Collect (50,000 live, 10 cycles + mutator work):\n");
+        std::printf("  Sync : wall=%7.2f ms | mutator=%5.2f it/s | blocking pause p50=%7.1f us\n",
+                    sync_async.sync_wall_ms, sync_async.sync_mutator_iters_per_sec, sync_async.sync_pause_p50_us);
+        std::printf("  Async: wall=%7.2f ms | mutator=%5.2f it/s | STW pause p50     =%7.1f us\n",
+                    sync_async.async_wall_ms, sync_async.async_mutator_iters_per_sec, sync_async.async_stw_p50_us);
+
+        const auto auto_fp = bench_auto_fast_path(gc);
+        std::printf("\n[11] Auto-GC Fast-Path Overhead (50,000 x 64B, median of 5):\n");
+        for (const auto& r : auto_fp) {
+            std::printf("  %-24s %6.2f ns/op (%10.0f ops/s)\n",
+                        r.label.c_str(), r.ns_per_op, r.ops_per_sec);
+        }
+
+        const auto s3 = bench_large_leaf_rss(gc);
+        std::printf("\n[16] Large Resident Leaf Working Set (%zu x 1MB = %zu MB dirty, %d cycles):\n",
+                    s3.buf_count, s3.total_mb, s3.cycles);
+        std::printf("  fork p50=%6.1f us | STW p50=%6.1f us max=%6.1f us | post-fork CoW mutate (1K pages) p50=%7.1f us | dontfork=%.1f MB\n",
+                    s3.fork_p50_us, s3.stw_p50_us, s3.stw_max_us, s3.cow_mutate_p50_us, s3.dontfork_mb);
+        std::printf("  [16b] %zu x 128B live: alloc=%6.2f ms | STW p50=%6.1f us | new_slabs=%zu\n",
+                    s3.small_live_objs, s3.small_alloc_ms, s3.small_stw_p50_us, s3.slab_chunks_after_small);
+        return 0;
+    }
+
+    if (only_stage3) {
+        const auto s3 = bench_large_leaf_rss(gc);
+        std::printf("\n[16] Large Resident Leaf Working Set (%zu x 1MB = %zu MB dirty, %d cycles):\n",
+                    s3.buf_count, s3.total_mb, s3.cycles);
+        std::printf("  fork p50=%6.1f us | STW p50=%6.1f us max=%6.1f us | post-fork CoW mutate (1K pages) p50=%7.1f us | dontfork=%.1f MB\n",
+                    s3.fork_p50_us, s3.stw_p50_us, s3.stw_max_us, s3.cow_mutate_p50_us, s3.dontfork_mb);
+        std::printf("  [16b] %zu x 128B live: alloc=%6.2f ms | STW p50=%6.1f us | new_slabs=%zu\n",
+                    s3.small_live_objs, s3.small_alloc_ms, s3.small_stw_p50_us, s3.slab_chunks_after_small);
+        return 0;
+    }
+
+    if (only_stage12) {
+        const auto high_vma = bench_high_vma_stw(gc);
+        std::printf("\n[14] High-VMA STW Latency (%zu x 32KB large VMAs, %d bg threads, %d cycles):\n",
+                    high_vma.vma_objects, high_vma.bg_threads, high_vma.cycles);
+        std::printf("  suspend p50=%6.1f us | STW p50=%6.1f us p95=%6.1f us max=%6.1f us\n",
+                    high_vma.suspend_p50_us, high_vma.stw_p50_us,
+                    high_vma.stw_p95_us, high_vma.stw_max_us);
+
+        const auto ord_del = bench_ordered_delete_dispatch(gc);
+        std::printf("\n[15] Main-Thread Ordered Delete Dispatch (%zu-node LinkNode chain, %d rounds):\n",
+                    ord_del.chain_len, ord_del.rounds);
+        std::printf("  process_deletes() p50=%6.3f ms (min=%6.3f ms max=%6.3f ms) | deleted=%zu\n",
+                    ord_del.delete_p50_ms, ord_del.delete_min_ms,
+                    ord_del.delete_max_ms, ord_del.deleted_objects);
+        return 0;
+    }
 
     const auto small_alloc = bench_alloc_small(gc);
     std::printf("\n[1] Small Allocation (50,000 x 64B, Alloc vs Free/Async Reclaim):\n");
@@ -1867,11 +2374,45 @@ int main(int argc, char** argv) {
                 auto_mt.wall_ms, auto_mt.ops_per_sec, auto_mt.peak_heap_mb,
                 static_cast<unsigned long long>(auto_mt.cycles));
 
+    const auto high_vma = bench_high_vma_stw(gc);
+    std::printf("\n[14] High-VMA STW Latency (%zu x 32KB large VMAs, %d bg threads, %d cycles):\n",
+                high_vma.vma_objects, high_vma.bg_threads, high_vma.cycles);
+    std::printf("  suspend p50=%6.1f us | STW p50=%6.1f us p95=%6.1f us max=%6.1f us\n",
+                high_vma.suspend_p50_us, high_vma.stw_p50_us,
+                high_vma.stw_p95_us, high_vma.stw_max_us);
+
+    const auto ord_del = bench_ordered_delete_dispatch(gc);
+    std::printf("\n[15] Main-Thread Ordered Delete Dispatch (%zu-node LinkNode chain, %d rounds):\n",
+                ord_del.chain_len, ord_del.rounds);
+    std::printf("  process_deletes() p50=%6.3f ms (min=%6.3f ms max=%6.3f ms) | deleted=%zu\n",
+                ord_del.delete_p50_ms, ord_del.delete_min_ms,
+                ord_del.delete_max_ms, ord_del.deleted_objects);
+
+    const auto leaf_rss = bench_large_leaf_rss(gc);
+    std::printf("\n[16] Large Resident Leaf Working Set (%zu x 1MB = %zu MB dirty, %d cycles):\n",
+                leaf_rss.buf_count, leaf_rss.total_mb, leaf_rss.cycles);
+    std::printf("  fork p50=%6.1f us | STW p50=%6.1f us max=%6.1f us | post-fork CoW mutate (1K pages) p50=%7.1f us | dontfork=%.1f MB\n",
+                leaf_rss.fork_p50_us, leaf_rss.stw_p50_us, leaf_rss.stw_max_us,
+                leaf_rss.cow_mutate_p50_us, leaf_rss.dontfork_mb);
+    std::printf("  [16b] %zu x 128B live: alloc=%6.2f ms | STW p50=%6.1f us | new_slabs=%zu\n",
+                leaf_rss.small_live_objs, leaf_rss.small_alloc_ms,
+                leaf_rss.small_stw_p50_us, leaf_rss.slab_chunks_after_small);
+
+    const auto gen_res = bench_generational_minor_vs_major(gc);
+    std::printf("\n[17] BiBOP Full Trace vs Generational Minor GC (%zu Old LinkNodes + %zu Young churn, %d rounds):\n",
+                gen_res.old_live, gen_res.young_churn, gen_res.rounds);
+    std::printf("  Major: STW p50=%6.1f us | trace p50=%7.1f us | total p50=%7.1f us\n",
+                gen_res.major_stw_p50_us, gen_res.major_trace_p50_us, gen_res.major_total_p50_us);
+    std::printf("  Minor: STW p50=%6.1f us | trace p50=%7.1f us | total p50=%7.1f us | speedup: trace=%.2fx total=%.2fx\n",
+                gen_res.minor_stw_p50_us, gen_res.minor_trace_p50_us, gen_res.minor_total_p50_us,
+                gen_res.trace_speedup, gen_res.total_speedup);
+
     if (!json_path.empty()) {
         write_json(json_path, small_alloc, large_alloc, stack1, stack4,
                    heap_scale, sync_async, mt_scale, cyclic,
                    stack_realistic, tlab_burst, mixed,
-                   auto_fp, auto_sweep, auto_mt);
+                   auto_fp, auto_sweep, auto_mt, high_vma, ord_del,
+                   leaf_rss, gen_res);
         std::printf("\nWrote benchmark JSON to %s\n", json_path.c_str());
     }
     return 0;
