@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <type_traits>
 
 namespace gruagach {
@@ -169,3 +170,12 @@ static_assert(std::is_standard_layout_v<GcPtr<int>>);
 #define GC_PTR(T) ::gruagach::GcPtr<T>
 
 }  // namespace gruagach
+
+namespace std {
+template <typename T>
+struct hash<::gruagach::GcPtr<T>> {
+    std::size_t operator()(const ::gruagach::GcPtr<T>& p) const noexcept {
+        return std::hash<T*>{}(p.get());
+    }
+};
+}  // namespace std

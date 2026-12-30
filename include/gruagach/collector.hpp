@@ -20,6 +20,22 @@
 
 namespace gruagach {
 
+namespace detail {
+
+struct alignas(16) RootSlot {
+    std::atomic<void**> slot_ptr{nullptr};
+    RootSlot* next_free = nullptr;
+};
+
+struct RootChunk {
+    static constexpr std::size_t kSlots = 1024;
+    RootChunk* next = nullptr;
+    std::atomic<std::size_t> used{0};
+    RootSlot slots[kSlots]{};
+};
+
+}  // namespace detail
+
 std::int64_t current_process_id() noexcept;
 
 enum class AutoCollectMode : std::uint8_t {
@@ -99,7 +115,7 @@ struct CollectionStats {
 class Collector {
 public:
     static constexpr std::size_t kMaxGlobalRanges = 16;
-    static constexpr std::size_t kMaxExplicitRoots = 1024;
+    static constexpr std::size_t kMaxExplicitRoots = detail::RootChunk::kSlots;
     static constexpr std::size_t kNumIntakeShards = 16;
 
     static Collector& instance() noexcept;
@@ -185,7 +201,9 @@ public:
         return allocator_.slab_chunk_count();
     }
 
-    // Lock-free explicit root registration.
+    // O(1) lock-free growable explicit root registration.
+    detail::RootSlot* register_root(void** slot) noexcept;
+    void unregister_root(detail::RootSlot* handle) noexcept;
     bool add_root(void** slot) noexcept;
     void remove_root(void** slot) noexcept;
 
@@ -318,7 +336,11 @@ private:
     std::size_t win_prev_dyn_edges_cap_ = 256;
 #endif
 
-    std::array<std::atomic<void**>, kMaxExplicitRoots> explicit_roots_{};
+    detail::RootChunk inline_root_chunk_{};
+    std::atomic<detail::RootChunk*> root_chunks_head_{nullptr};
+    std::atomic<detail::RootChunk*> active_root_chunk_{nullptr};
+    TreiberStack<detail::RootSlot, &detail::RootSlot::next_free> free_root_slots_{};
+    std::mutex root_grow_mutex_{};
 
     // Pre-populated before fork() so STW and child never invoke dyld.
     MemoryRange global_ranges_[kMaxGlobalRanges]{};
@@ -385,19 +407,41 @@ template <typename T>
 class GcRoot {
 public:
     explicit GcRoot(T* ptr = nullptr) noexcept : ptr_(ptr) {
-        registered_ = Collector::instance().add_root(reinterpret_cast<void**>(&ptr_));
+        handle_ = Collector::instance().register_root(reinterpret_cast<void**>(&ptr_));
     }
 
     ~GcRoot() noexcept {
-        if (registered_) {
-            Collector::instance().remove_root(reinterpret_cast<void**>(&ptr_));
+        if (handle_ != nullptr) {
+            Collector::instance().unregister_root(handle_);
         }
     }
 
     GcRoot(const GcRoot&) = delete;
     GcRoot& operator=(const GcRoot&) = delete;
-    GcRoot(GcRoot&&) = delete;
-    GcRoot& operator=(GcRoot&&) = delete;
+
+    GcRoot(GcRoot&& other) noexcept : ptr_(other.ptr_), handle_(other.handle_) {
+        if (handle_ != nullptr) {
+            handle_->slot_ptr.store(reinterpret_cast<void**>(&ptr_), std::memory_order_release);
+        }
+        other.handle_ = nullptr;
+        other.ptr_ = nullptr;
+    }
+
+    GcRoot& operator=(GcRoot&& other) noexcept {
+        if (this != &other) {
+            if (handle_ != nullptr) {
+                Collector::instance().unregister_root(handle_);
+            }
+            ptr_ = other.ptr_;
+            handle_ = other.handle_;
+            if (handle_ != nullptr) {
+                handle_->slot_ptr.store(reinterpret_cast<void**>(&ptr_), std::memory_order_release);
+            }
+            other.handle_ = nullptr;
+            other.ptr_ = nullptr;
+        }
+        return *this;
+    }
 
     GcRoot& operator=(T* ptr) noexcept {
         ptr_ = ptr;
@@ -418,7 +462,7 @@ public:
 
 private:
     T* ptr_ = nullptr;
-    bool registered_ = false;
+    detail::RootSlot* handle_ = nullptr;
 };
 
 }  // namespace gruagach

@@ -79,6 +79,7 @@ gruagach_add_test(test_gc_destruction_order tests/test_gc_destruction_order.cpp)
 gruagach_add_test(test_gc_auto_trigger tests/test_gc_auto_trigger.cpp)
 gruagach_add_test(test_gc_generational tests/test_gc_generational.cpp)
 gruagach_add_test(test_gc_pathological tests/test_gc_pathological.cpp)
+gruagach_add_test(test_gc_stl_and_heap_roots tests/test_gc_stl_and_heap_roots.cpp)
 
 add_executable(gruagach_demo examples/demo.cpp)
 target_link_libraries(gruagach_demo PRIVATE gruagach)

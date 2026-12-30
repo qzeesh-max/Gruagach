@@ -14,10 +14,11 @@ In Scottish Gaelic folklore, the **Gruagach** (a cousin of the brownie) is a pro
 
 ## Design Overview
 
-- **C++26 Reflection Layout Discovery (`include/gruagach/reflection.hpp`)**: Uses `<meta>` (`^^T`, `std::meta::nonstatic_data_members_of`, `std::meta::bases_of`, `std::meta::annotations_of_with_type`, `std::define_static_array`) to build compile-time `TypeDescriptor` tables for every managed type—including private members, inherited bases (multiple and skipping virtual bases), nested structs, fixed/multi-dimensional arrays, `std::array`, `std::atomic<T*>`, `std::vector`, and `std::optional` (while skipping unannotated raw pointers).
-- **Managed Pointer Identification (`include/gruagach/annotations.hpp`)**:
-  - `GC_MANAGED`: wraps the C++26 annotation `[[= ::gruagach::detail::managed_ptr_annotation]]` to tag raw pointers, `std::atomic<T*>`, `std::vector<T*>`, or `std::optional<T*>` members.
-  - `GC_PTR(T)` (`gruagach::GcPtr<T>`): zero-overhead single-pointer wrapper whose internal pointer is annotated with `GC_MANAGED`.
+- **C++26 Reflection Layout Discovery (`include/gruagach/reflection.hpp`)**: Uses `<meta>` (`^^T`, `std::meta::nonstatic_data_members_of`, `std::meta::bases_of`, `std::meta::annotations_of_with_type`, `std::define_static_array`) to build compile-time `TypeDescriptor` tables for every managed type—including private members, inherited bases (multiple and skipping virtual bases), nested structs, fixed/multi-dimensional arrays, `std::array`, `std::atomic<T*>`, `std::pair` (flattened directly into `ptr_offsets` for card-table fast path), `std::tuple`, `std::variant`, `std::optional`, **all standard STL containers** (`std::vector`, `std::deque`, `std::list`, `std::forward_list`, `std::set`, `std::multiset`, `std::map`, `std::multimap`, `std::unordered_set`, `std::unordered_map`, `std::unordered_multimap`, `std::flat_map`, `std::flat_set`, `std::stack`, `std::queue`, `std::priority_queue`) via lightweight concept-based dispatch with compile-time leaf pruning, and `std::unique_ptr`/`std::shared_ptr` to regular-heap objects holding managed pointers (while skipping unannotated raw pointers and all plain STL types like `std::string`, `std::vector<int>`, `std::map<std::string, double>`).
+- **Managed Pointer Identification & Explicit Roots (`include/gruagach/annotations.hpp`, `include/gruagach/collector.hpp`)**:
+  - `GC_MANAGED`: wraps the C++26 annotation `[[= ::gruagach::detail::managed_ptr_annotation]]` to tag raw pointers, `std::atomic<T*>`, `std::pair`, `std::tuple`, `std::variant`, `std::optional`, or any STL container of raw pointers.
+  - `GC_PTR(T)` (`gruagach::GcPtr<T>`): zero-overhead single-pointer wrapper with `operator<=>` and `std::hash<GcPtr<T>>` (works directly as keys/values in `std::map`, `std::set`, `std::unordered_map`, `std::unordered_set`, `std::flat_map`, etc.).
+  - `gruagach::GcRoot<T>`: **O(1) lock-free growable** explicit root backed by 1,024-slot `RootChunk`s and an intrusive `TreiberStack` freelist (no fixed 1,024-root cap), with **`noexcept` move construction/assignment** via atomic single-word slot handoff—so regular-heap domain objects (`new`, `std::make_unique`, `std::make_shared`) and `std::vector<GcRoot<T>>` can hold arbitrary numbers of managed pointers safely across reallocations and concurrent collections.
 - **Tagged `operator new` (`include/gruagach/new_operator.hpp`)**:
   - `new (gruagach::gc_tag<T>) T(...)` or `GC_NEW(T, ...)` registers the allocation with its compile-time reflected `TypeDescriptor`.
   - `gruagach::Collectable` non-templated mixin powered by C++23/26 explicit object parameters ("deducing `this`") provides `gc_descriptor()`, `gc_type_name()`, `gc_ptr()`, `gc_clone()`, and fluent `gc_tap()` with zero template boilerplate and without hiding global `operator new` / `operator delete` overloads.
@@ -101,7 +102,7 @@ flowchart TD
 ## Build & Test (Native)
 
 ```bash
-# Direct CMake (16 unit & stress test suites + demo + benchmark)
+# Direct CMake (17 unit & stress test suites + demo + benchmark)
 cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/homebrew/bin/g++-16
 cmake --build build
 ctest --test-dir build --output-on-failure -V
@@ -162,10 +163,10 @@ Run all three Linux memory-safety checks inside Docker via [scripts/docker-valgr
 ./scripts/docker-valgrind.sh
 ```
 
-- **Valgrind Memcheck** (`--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all`): **0 bytes in 0 blocks, 0 errors** across non-forking suites, including `test_gc_exit_drain` (1,331 auto-drained objects, silent and `GRUAGACH_GC_LOG=trace`) and `test_gc_pathological --drain-only` (4,834 allocs, 4,834 frees).
-- **AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer** (`-DGRUAGACH_ENABLE_ASAN_UBSAN=ON`): **16/16 test suites + demo passed** on Linux with 0 errors and 0 leaks.
-- **Standalone LeakSanitizer** (`-DGRUAGACH_ENABLE_LSAN=ON`): **16/16 test suites + demo passed** on Linux with 0 leaks.
-- **macOS `leaks --atExit` & ASan/UBSan**: **0 leaks for 0 total leaked bytes** on `test_gc_exit_drain` and `test_gc_pathological --drain-only`; zero ASan/UBSan errors across all 16 suites (including `test_gc_pathological` and `test_gc_generational`).
+- **Valgrind Memcheck** (`--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all`): **0 bytes in 0 blocks, 0 errors** across non-forking suites, including `test_gc_exit_drain` (silent and `GRUAGACH_GC_LOG=trace`), `test_gc_pathological --drain-only`, and `test_gc_stl_and_heap_roots --drain-only`.
+- **AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer** (`-DGRUAGACH_ENABLE_ASAN_UBSAN=ON`): **17/17 test suites + demo passed** on Linux with 0 errors and 0 leaks.
+- **Standalone LeakSanitizer** (`-DGRUAGACH_ENABLE_LSAN=ON`): **17/17 test suites + demo passed** on Linux with 0 leaks.
+- **macOS `leaks --atExit` & ASan/UBSan**: **0 leaks for 0 total leaked bytes** on `test_gc_exit_drain`, `test_gc_pathological --drain-only`, and `test_gc_stl_and_heap_roots --drain-only`; zero ASan/UBSan errors across all suites.
 
 ## Code Coverage
 
@@ -179,7 +180,7 @@ Coverage uses GCC `gcov` JSON v2 output and instruments forked child collector t
 ./scripts/docker-coverage.sh --min-line-cov 88 --json-out benchmarks/results/coverage-linux.json
 ```
 
-Latest unit-test coverage baseline (9-suite milestone; full test suite now has **16 suites** adding `test_gc_drain`, `test_gc_exit_drain`, `test_gc_logging`, `test_gc_destruction_order`, `test_gc_auto_trigger`, `test_gc_generational`, and `test_gc_pathological`, passing on macOS, Linux, and Windows/Wine 11):
+Latest unit-test coverage baseline (9-suite milestone; full test suite now has **17 suites** adding `test_gc_drain`, `test_gc_exit_drain`, `test_gc_logging`, `test_gc_destruction_order`, `test_gc_auto_trigger`, `test_gc_generational`, `test_gc_pathological`, and `test_gc_stl_and_heap_roots`, passing on macOS, Linux, and Windows/Wine 11):
 - **macOS (`Darwin arm64`)**: **92.0%** line coverage (`1045/1136`), **72.2%** branch, **86.8%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.8%, `new_operator.hpp`: 91.5%).
 - **Linux (`Linux aarch64`)**: **92.1%** line coverage (`1153/1252`), **72.0%** branch, **87.4%** function (`treiber_stack.hpp`: 100.0%, `allocator.cpp`: 95.5%, `new_operator.hpp`: 91.5%).
 - **Windows (`x86_64-w64-mingw32`, Wine 11)**: **95.6%** line coverage (`1096/1146`), **76.2%** branch, **89.0%** function (`collector.cpp`: 95.7%, `allocator.cpp`: 95.6%, `thread_snapshot.cpp`: 93.3%).

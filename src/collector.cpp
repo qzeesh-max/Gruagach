@@ -809,9 +809,10 @@ Collector& Collector::instance() noexcept {
 
 Collector::Collector() noexcept : start_time_us_(now_us()) {
     register_current_thread_stack();
-    for (auto& slot : explicit_roots_) {
-        slot.store(nullptr, std::memory_order_relaxed);
-    }
+    inline_root_chunk_.next = nullptr;
+    inline_root_chunk_.used.store(0, std::memory_order_relaxed);
+    root_chunks_head_.store(&inline_root_chunk_, std::memory_order_relaxed);
+    active_root_chunk_.store(&inline_root_chunk_, std::memory_order_relaxed);
     last_gc_end_us_.store(start_time_us_, std::memory_order_relaxed);
     refresh_pacing_target();
     if (const char* env_log = std::getenv("GRUAGACH_GC_LOG"); env_log != nullptr) {
@@ -835,6 +836,14 @@ Collector::~Collector() noexcept {
     // Flush queued exit-drain events and join the background logger thread
     // before SlabAllocator::~SlabAllocator() runs.
     logger_.shutdown();
+    detail::RootChunk* chunk = root_chunks_head_.load(std::memory_order_relaxed);
+    while (chunk != nullptr) {
+        detail::RootChunk* next = chunk->next;
+        if (chunk != &inline_root_chunk_) {
+            delete chunk;
+        }
+        chunk = next;
+    }
 }
 
 void Collector::configure(const CollectorConfig& config) noexcept {
@@ -1351,32 +1360,75 @@ void Collector::abort_allocation(void* payload) noexcept {
                      std::memory_order_release);
 }
 
-bool Collector::add_root(void** slot) noexcept {
+detail::RootSlot* Collector::register_root(void** slot) noexcept {
     if (slot == nullptr) {
-        return false;
+        return nullptr;
     }
-    for (auto& entry : explicit_roots_) {
-        void** expected = nullptr;
-        if (entry.compare_exchange_strong(expected, slot,
-                                          std::memory_order_release,
-                                          std::memory_order_relaxed)) {
-            return true;
+    if (detail::RootSlot* recycled = free_root_slots_.pop(); recycled != nullptr) {
+        recycled->slot_ptr.store(slot, std::memory_order_release);
+        return recycled;
+    }
+
+    for (;;) {
+        detail::RootChunk* chunk = active_root_chunk_.load(std::memory_order_acquire);
+        const std::size_t idx = chunk->used.fetch_add(1, std::memory_order_relaxed);
+        if (idx < detail::RootChunk::kSlots) {
+            detail::RootSlot* rs = &chunk->slots[idx];
+            rs->slot_ptr.store(slot, std::memory_order_release);
+            return rs;
         }
+
+        std::lock_guard<std::mutex> lk(root_grow_mutex_);
+        detail::RootChunk* cur = active_root_chunk_.load(std::memory_order_acquire);
+        if (cur != chunk) {
+            continue;
+        }
+        auto* next_chunk = new (std::nothrow) detail::RootChunk();
+        if (next_chunk == nullptr) {
+            return nullptr;
+        }
+        next_chunk->slots[0].slot_ptr.store(slot, std::memory_order_relaxed);
+        next_chunk->used.store(1, std::memory_order_release);
+        next_chunk->next = root_chunks_head_.load(std::memory_order_relaxed);
+        root_chunks_head_.store(next_chunk, std::memory_order_release);
+        active_root_chunk_.store(next_chunk, std::memory_order_release);
+        return &next_chunk->slots[0];
     }
-    return false;
+}
+
+void Collector::unregister_root(detail::RootSlot* handle) noexcept {
+    if (handle == nullptr) {
+        return;
+    }
+    handle->slot_ptr.store(nullptr, std::memory_order_release);
+    free_root_slots_.push(handle);
+}
+
+bool Collector::add_root(void** slot) noexcept {
+    return register_root(slot) != nullptr;
 }
 
 void Collector::remove_root(void** slot) noexcept {
     if (slot == nullptr) {
         return;
     }
-    for (auto& entry : explicit_roots_) {
-        void** expected = slot;
-        if (entry.compare_exchange_strong(expected, nullptr,
-                                          std::memory_order_release,
-                                          std::memory_order_relaxed)) {
-            return;
+    detail::RootChunk* chunk = root_chunks_head_.load(std::memory_order_acquire);
+    while (chunk != nullptr) {
+        const std::size_t raw_used = chunk->used.load(std::memory_order_acquire);
+        const std::size_t limit = raw_used < detail::RootChunk::kSlots
+                                      ? raw_used
+                                      : detail::RootChunk::kSlots;
+        for (std::size_t i = 0; i < limit; ++i) {
+            void** expected = slot;
+            if (chunk->slots[i].slot_ptr.compare_exchange_strong(
+                    expected, nullptr,
+                    std::memory_order_release,
+                    std::memory_order_relaxed)) {
+                free_root_slots_.push(&chunk->slots[i]);
+                return;
+            }
         }
+        chunk = chunk->next;
     }
 }
 
@@ -1884,12 +1936,19 @@ void Collector::run_child_collector(int write_fd,
         scan_range_conservative_fn(scan_start, snap.stack_hi, 0, 0, mark_address);
     }
 
-    // 3. Explicit GC root slots.
-    for (std::size_t i = 0; i < kMaxExplicitRoots; ++i) {
-        void** slot = explicit_roots_[i].load(std::memory_order_relaxed);
-        if (slot != nullptr) {
-            void* target = *slot;
-            mark_address(reinterpret_cast<std::uintptr_t>(target));
+    // 3. Explicit GC root slots (lock-free growable chunk list).
+    for (const detail::RootChunk* chunk = root_chunks_head_.load(std::memory_order_acquire);
+         chunk != nullptr; chunk = chunk->next) {
+        const std::size_t raw_used = chunk->used.load(std::memory_order_acquire);
+        const std::size_t limit = raw_used < detail::RootChunk::kSlots
+                                      ? raw_used
+                                      : detail::RootChunk::kSlots;
+        for (std::size_t i = 0; i < limit; ++i) {
+            void** slot = chunk->slots[i].slot_ptr.load(std::memory_order_relaxed);
+            if (slot != nullptr) {
+                void* target = *slot;
+                mark_address(reinterpret_cast<std::uintptr_t>(target));
+            }
         }
     }
 
@@ -2549,7 +2608,7 @@ WinSnapshot* capture_win_snapshot(AllocHeader* old_track_head,
                                   const MemoryRange* global_ranges,
                                   std::size_t global_range_count,
                                   bool scan_globals,
-                                  const std::array<std::atomic<void**>, Collector::kMaxExplicitRoots>& explicit_roots,
+                                  const detail::RootChunk* root_chunks_head,
                                   std::uint64_t start_us,
                                   std::uint64_t stw_start_us) noexcept {
     std::size_t total = 0;
@@ -2617,12 +2676,18 @@ WinSnapshot* capture_win_snapshot(AllocHeader* old_track_head,
 
     // 1. Capture conservative roots while all peer threads are suspended.
     WinEmitCtx root_ctx{&snap->roots, min_addr, max_addr, true};
-    for (const auto& entry : explicit_roots) {
-        void** slot = entry.load(std::memory_order_acquire);
-        if (slot != nullptr) {
-            void* val = nullptr;
-            std::memcpy(&val, slot, sizeof(val));
-            win_emit_ptr(val, &root_ctx);
+    for (const detail::RootChunk* chunk = root_chunks_head; chunk != nullptr; chunk = chunk->next) {
+        const std::size_t raw_used = chunk->used.load(std::memory_order_acquire);
+        const std::size_t limit = raw_used < detail::RootChunk::kSlots
+                                      ? raw_used
+                                      : detail::RootChunk::kSlots;
+        for (std::size_t i = 0; i < limit; ++i) {
+            void** slot = chunk->slots[i].slot_ptr.load(std::memory_order_acquire);
+            if (slot != nullptr) {
+                void* val = nullptr;
+                std::memcpy(&val, slot, sizeof(val));
+                win_emit_ptr(val, &root_ctx);
+            }
         }
     }
     for (std::size_t i = 0; i < session.count; ++i) {
@@ -3304,12 +3369,19 @@ void* Collector::start_win_cycle(bool is_async,
 
     if (ww_ok && max_vm > min_vm) {
         WinEmitCtx root_ctx{&state->roots, min_vm, max_vm, true};
-        for (const auto& entry : explicit_roots_) {
-            void** slot = entry.load(std::memory_order_acquire);
-            if (slot != nullptr) {
-                void* val = nullptr;
-                std::memcpy(&val, slot, sizeof(val));
-                win_emit_ptr(val, &root_ctx);
+        for (const detail::RootChunk* chunk = root_chunks_head_.load(std::memory_order_acquire);
+             chunk != nullptr; chunk = chunk->next) {
+            const std::size_t raw_used = chunk->used.load(std::memory_order_acquire);
+            const std::size_t limit = raw_used < detail::RootChunk::kSlots
+                                          ? raw_used
+                                          : detail::RootChunk::kSlots;
+            for (std::size_t i = 0; i < limit; ++i) {
+                void** slot = chunk->slots[i].slot_ptr.load(std::memory_order_acquire);
+                if (slot != nullptr) {
+                    void* val = nullptr;
+                    std::memcpy(&val, slot, sizeof(val));
+                    win_emit_ptr(val, &root_ctx);
+                }
             }
         }
         for (std::size_t i = 0; i < snapshot_session_.count; ++i) {
@@ -3856,12 +3928,19 @@ CollectionStats Collector::run_win_concurrent_cycle(void* raw_state,
                 };
 
                 // (a) Re-scan roots (SKIP ts.is_self when async so reaper stack never false-roots).
-                for (const auto& entry : explicit_roots_) {
-                    void** slot = entry.load(std::memory_order_acquire);
-                    if (slot != nullptr) {
-                        void* val = nullptr;
-                        std::memcpy(&val, slot, sizeof(val));
-                        mark_addr(reinterpret_cast<std::uintptr_t>(val));
+                for (const detail::RootChunk* chunk = root_chunks_head_.load(std::memory_order_acquire);
+                     chunk != nullptr; chunk = chunk->next) {
+                    const std::size_t raw_used = chunk->used.load(std::memory_order_acquire);
+                    const std::size_t limit = raw_used < detail::RootChunk::kSlots
+                                                  ? raw_used
+                                                  : detail::RootChunk::kSlots;
+                    for (std::size_t i = 0; i < limit; ++i) {
+                        void** slot = chunk->slots[i].slot_ptr.load(std::memory_order_acquire);
+                        if (slot != nullptr) {
+                            void* val = nullptr;
+                            std::memcpy(&val, slot, sizeof(val));
+                            mark_addr(reinterpret_cast<std::uintptr_t>(val));
+                        }
                     }
                 }
                 for (std::size_t i = 0; i < snapshot_session_.count; ++i) {
@@ -4221,7 +4300,7 @@ CollectionStats Collector::collect_with_cause(GcTriggerCause cause, bool is_mino
             const std::uint64_t snap_start = now_us();
             snap = capture_win_snapshot(old_track_head_, young_track_head_, adopted_shards, kNumIntakeShards,
                                         snapshot_session_, global_ranges_, global_range_count_,
-                                        config_.scan_globals, explicit_roots_, cycle_start_us, stw_start);
+                                        config_.scan_globals, root_chunks_head_.load(std::memory_order_acquire), cycle_start_us, stw_start);
             resume_and_cleanup(snapshot_session_);
             snap_us = now_us() - snap_start;
             for (std::size_t i = 0; i < kNumIntakeShards; ++i) {
@@ -4428,7 +4507,7 @@ bool Collector::collect_async_with_cause(GcTriggerCause cause, bool is_minor) {
         const std::uint64_t snap_start = now_us();
         snap = capture_win_snapshot(old_track_head_, young_track_head_, adopted_shards, kNumIntakeShards,
                                     snapshot_session_, global_ranges_, global_range_count_,
-                                    config_.scan_globals, explicit_roots_, start_us, stw_start);
+                                    config_.scan_globals, root_chunks_head_.load(std::memory_order_acquire), start_us, stw_start);
         resume_and_cleanup(snapshot_session_);
         snap_us = now_us() - snap_start;
         for (std::size_t i = 0; i < kNumIntakeShards; ++i) {

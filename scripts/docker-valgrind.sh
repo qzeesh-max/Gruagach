@@ -69,6 +69,15 @@ exec docker run --rm \
             --error-exitcode=1 \
             /tmp/gruagach-valgrind-build/test_gc_pathological --drain-only
 
+        echo "--- valgrind: test_gc_stl_and_heap_roots --drain-only ---"
+        valgrind \
+            --leak-check=full \
+            --show-leak-kinds=all \
+            --errors-for-leak-kinds=all \
+            --track-origins=yes \
+            --error-exitcode=1 \
+            /tmp/gruagach-valgrind-build/test_gc_stl_and_heap_roots --drain-only
+
         echo "--- valgrind: test_gc_exit_drain (GRUAGACH_GC_LOG=trace) ---"
         GRUAGACH_GC_LOG=trace valgrind \
             --leak-check=full \

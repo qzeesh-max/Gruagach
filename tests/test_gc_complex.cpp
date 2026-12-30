@@ -293,17 +293,17 @@ void scrub_stack() {
     void* bogus_slot = nullptr;
     gc.remove_root(&bogus_slot);
 
-    // Fill the explicit root table to capacity and verify overflow returns false.
-    void* slots[gruagach::Collector::kMaxExplicitRoots + 1]{};
+    // Fill past the initial inline chunk capacity and verify dynamic growth succeeds.
+    constexpr std::size_t kTotalSlots = gruagach::Collector::kMaxExplicitRoots + 256;
+    void* slots[kTotalSlots]{};
     std::size_t registered = 0;
-    for (std::size_t i = 0; i < gruagach::Collector::kMaxExplicitRoots; ++i) {
+    for (std::size_t i = 0; i < kTotalSlots; ++i) {
         if (gc.add_root(&slots[i])) {
             ++registered;
         }
     }
-    CHECK(registered == gruagach::Collector::kMaxExplicitRoots);
-    CHECK(!gc.add_root(&slots[gruagach::Collector::kMaxExplicitRoots]));
-    for (std::size_t i = 0; i < gruagach::Collector::kMaxExplicitRoots; ++i) {
+    CHECK(registered == kTotalSlots);
+    for (std::size_t i = 0; i < kTotalSlots; ++i) {
         gc.remove_root(&slots[i]);
     }
 
