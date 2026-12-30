@@ -5,6 +5,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <vector>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define GRUAGACH_NO_ASAN [[gnu::no_sanitize_address]]
+#else
+#define GRUAGACH_NO_ASAN
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -175,11 +182,20 @@ bool read_exact(int fd, void* buf, std::size_t bytes) noexcept {
     _exit(code);
 }
 
+#if defined(__APPLE__)
+extern "C" pid_t __fork(void);
+#endif
+
 pid_t fork_snapshot_process() noexcept {
 #if defined(__linux__)
     // Use raw SYS_clone to bypass glibc pthread_atfork / malloc locks held by
     // signal-parked peer threads.
     return static_cast<pid_t>(syscall(SYS_clone, SIGCHLD, 0, nullptr, nullptr, 0));
+#elif defined(__APPLE__)
+    // Call libsystem_kernel's __fork() directly to bypass libSystem_atfork_prepare /
+    // _malloc_fork_prepare, which would otherwise deadlock on _os_unfair_lock if a
+    // Mach-suspended peer thread is inside malloc(). The child is strictly malloc-free.
+    return __fork();
 #else
     return fork();
 #endif
@@ -301,11 +317,11 @@ void emit_ptr_callback(const void* ptr, void* raw_ctx) noexcept {
     mark_address(*ctx, reinterpret_cast<std::uintptr_t>(ptr));
 }
 
-void scan_range_conservative(TraceContext& ctx,
-                             std::uintptr_t start,
-                             std::uintptr_t end,
-                             std::uintptr_t skip_lo,
-                             std::uintptr_t skip_hi) noexcept {
+GRUAGACH_NO_ASAN void scan_range_conservative(TraceContext& ctx,
+                                              std::uintptr_t start,
+                                              std::uintptr_t end,
+                                              std::uintptr_t skip_lo,
+                                              std::uintptr_t skip_hi) noexcept {
     if (end <= start) {
         return;
     }
@@ -318,7 +334,11 @@ void scan_range_conservative(TraceContext& ctx,
             continue;
         }
         std::uintptr_t word = 0;
+#if defined(__SANITIZE_ADDRESS__)
+        word = *reinterpret_cast<const std::uintptr_t*>(addr);
+#else
         std::memcpy(&word, reinterpret_cast<const void*>(addr), sizeof(word));
+#endif
         mark_address(ctx, word);
     }
 }
@@ -1567,6 +1587,307 @@ void Collector::wait_for_collection() {
     }
 }
 
+void Collector::destroy_and_deallocate_batch(AllocHeader** headers,
+                                             std::size_t count) noexcept {
+    if (count == 0) {
+        return;
+    }
+    if (count == 1) {
+        AllocHeader* hdr = headers[0];
+        if (hdr->desc != nullptr && hdr->desc->destroy != nullptr && hdr->payload != nullptr) {
+            hdr->desc->destroy(hdr->payload);
+        }
+        allocator_.deallocate(hdr);
+        allocator_.flush_thread_cache();
+        return;
+    }
+
+    auto two_phase_linear = [&](AllocHeader* const* order, std::size_t n) noexcept {
+        // Phase 1: invoke all destructors while every block in the batch remains mapped.
+        for (std::size_t i = 0; i < n; ++i) {
+            AllocHeader* hdr = order[i];
+            if (hdr->desc != nullptr && hdr->desc->destroy != nullptr && hdr->payload != nullptr) {
+                hdr->desc->destroy(hdr->payload);
+            }
+        }
+        // Phase 2: deallocate/unmap all blocks only after every destructor has returned.
+        for (std::size_t i = 0; i < n; ++i) {
+            allocator_.deallocate(order[i]);
+        }
+        allocator_.flush_thread_cache();
+    };
+
+    bool any_can_ref = false;
+    if (config_.ordered_destruction) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const TypeDescriptor* desc = headers[i]->desc;
+            if (desc == nullptr || desc->conservative_scan ||
+                desc->ptr_offset_count > 0 || desc->dyn_field_count > 0) {
+                any_can_ref = true;
+                break;
+            }
+        }
+    }
+
+    if (!any_can_ref) {
+        two_phase_linear(headers, count);
+        return;
+    }
+
+    try {
+        struct DeadEntry {
+            std::uintptr_t start;
+            std::uintptr_t end;
+            AllocHeader* hdr;
+        };
+
+        std::vector<DeadEntry> entries;
+        entries.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            AllocHeader* h = headers[i];
+            const auto start = reinterpret_cast<std::uintptr_t>(h->payload);
+            const std::size_t span = h->payload_size > 0 ? h->payload_size : 1;
+            entries.push_back(DeadEntry{start, start + span, h});
+        }
+
+        std::sort(entries.begin(), entries.end(),
+                  [](const DeadEntry& a, const DeadEntry& b) noexcept {
+                      return a.start < b.start;
+                  });
+
+        const std::uintptr_t min_addr = entries.front().start;
+        std::uintptr_t max_addr = entries.back().end;
+        for (const auto& e : entries) {
+            if (e.end > max_addr) {
+                max_addr = e.end;
+            }
+        }
+
+        auto find_dead = [&](std::uintptr_t addr) noexcept -> std::size_t {
+            if (addr < min_addr || addr >= max_addr) {
+                return kNotFound;
+            }
+            std::size_t lo = 0;
+            std::size_t hi = entries.size();
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if (addr < entries[mid].start) {
+                    hi = mid;
+                } else if (addr >= entries[mid].end) {
+                    lo = mid + 1;
+                } else {
+                    return mid;
+                }
+            }
+            return kNotFound;
+        };
+
+        // Build directed edge list u -> v ("u references v, so ~u() must run BEFORE ~v()")
+        // using a flat CSR-style adjacency structure for cache efficiency.
+        std::vector<std::size_t> adj_offsets(count + 1, 0);
+        std::vector<std::uint32_t> adj_targets;
+        adj_targets.reserve(count);
+
+        struct EdgeEmitCtx {
+            std::vector<std::uint32_t>* targets;
+            std::size_t self_idx;
+            std::uintptr_t min_addr;
+            std::uintptr_t max_addr;
+            const std::vector<DeadEntry>* entries;
+            bool ok;
+        };
+
+        auto emit_edge = [](const void* ptr, void* raw_ctx) noexcept {
+            if (ptr == nullptr) {
+                return;
+            }
+            auto* ctx = static_cast<EdgeEmitCtx*>(raw_ctx);
+            if (!ctx->ok) {
+                return;
+            }
+            const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+            if (addr < ctx->min_addr || addr >= ctx->max_addr) {
+                return;
+            }
+            std::size_t lo = 0;
+            std::size_t hi = ctx->entries->size();
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                const auto& e = (*ctx->entries)[mid];
+                if (addr < e.start) {
+                    hi = mid;
+                } else if (addr >= e.end) {
+                    lo = mid + 1;
+                } else {
+                    if (mid != ctx->self_idx) {
+                        try {
+                            ctx->targets->push_back(static_cast<std::uint32_t>(mid));
+                        } catch (...) {
+                            ctx->ok = false;
+                        }
+                    }
+                    return;
+                }
+            }
+        };
+
+        for (std::size_t i = 0; i < count; ++i) {
+            adj_offsets[i] = adj_targets.size();
+            const DeadEntry& entry = entries[i];
+            const AllocHeader* hdr = entry.hdr;
+            const TypeDescriptor* desc = hdr->desc;
+            EdgeEmitCtx ectx{&adj_targets, i, min_addr, max_addr, &entries, true};
+
+            if (desc != nullptr && !desc->conservative_scan) {
+                const auto* obj_base = static_cast<const std::byte*>(hdr->payload);
+                for (std::size_t p = 0; p < desc->ptr_offset_count; ++p) {
+                    const void* target = nullptr;
+                    std::memcpy(&target, obj_base + desc->ptr_offsets[p], sizeof(target));
+                    emit_edge(target, &ectx);
+                }
+                for (std::size_t d = 0; d < desc->dyn_field_count; ++d) {
+                    desc->dyn_fields[d].scan(
+                        obj_base + desc->dyn_fields[d].offset, emit_edge, &ectx);
+                }
+            } else {
+                const std::uintptr_t a_start = (entry.start + sizeof(std::uintptr_t) - 1) &
+                                               ~(sizeof(std::uintptr_t) - 1);
+                const std::uintptr_t a_end = entry.end & ~(sizeof(std::uintptr_t) - 1);
+                for (std::uintptr_t addr = a_start; addr + sizeof(std::uintptr_t) <= a_end;
+                     addr += sizeof(std::uintptr_t)) {
+                    std::uintptr_t word = 0;
+                    std::memcpy(&word, reinterpret_cast<const void*>(addr), sizeof(word));
+                    const std::size_t target_idx = find_dead(word);
+                    if (target_idx != kNotFound && target_idx != i) {
+                        adj_targets.push_back(static_cast<std::uint32_t>(target_idx));
+                    }
+                }
+            }
+
+            if (!ectx.ok) {
+                two_phase_linear(headers, count);
+                return;
+            }
+        }
+        adj_offsets[count] = adj_targets.size();
+
+        if (adj_targets.empty()) {
+            two_phase_linear(headers, count);
+            return;
+        }
+
+        // Iterative Tarjan's SCC algorithm (O(N + E), zero recursion so deep chains
+        // never overflow the call stack). Tarjan emits SCCs in reverse topological
+        // order (deepest dependees first, upstream referrers last).
+        struct TarjanFrame {
+            std::uint32_t u;
+            std::size_t edge_cursor;
+        };
+
+        std::vector<std::uint32_t> disc(count, 0);
+        std::vector<std::uint32_t> low(count, 0);
+        std::vector<std::uint8_t> on_stack(count, 0);
+        std::vector<std::uint32_t> tarjan_stack;
+        std::vector<TarjanFrame> call_stack;
+        std::vector<std::uint32_t> scc_nodes;
+        std::vector<std::pair<std::size_t, std::size_t>> scc_ranges;
+
+        tarjan_stack.reserve(count);
+        call_stack.reserve(count);
+        scc_nodes.reserve(count);
+        scc_ranges.reserve(count);
+
+        std::uint32_t next_disc = 1;
+        for (std::size_t start_u = 0; start_u < count; ++start_u) {
+            if (disc[start_u] != 0) {
+                continue;
+            }
+            disc[start_u] = next_disc;
+            low[start_u] = next_disc;
+            ++next_disc;
+            tarjan_stack.push_back(static_cast<std::uint32_t>(start_u));
+            on_stack[start_u] = 1;
+            call_stack.push_back(TarjanFrame{
+                static_cast<std::uint32_t>(start_u), adj_offsets[start_u]});
+
+            while (!call_stack.empty()) {
+                TarjanFrame& frame = call_stack.back();
+                const std::uint32_t u = frame.u;
+                const std::size_t edge_end = adj_offsets[u + 1];
+
+                if (frame.edge_cursor < edge_end) {
+                    const std::uint32_t v = adj_targets[frame.edge_cursor++];
+                    if (disc[v] == 0) {
+                        disc[v] = next_disc;
+                        low[v] = next_disc;
+                        ++next_disc;
+                        tarjan_stack.push_back(v);
+                        on_stack[v] = 1;
+                        call_stack.push_back(TarjanFrame{v, adj_offsets[v]});
+                    } else if (on_stack[v] != 0) {
+                        if (disc[v] < low[u]) {
+                            low[u] = disc[v];
+                        }
+                    }
+                    continue;
+                }
+
+                // Finish node u.
+                if (low[u] == disc[u]) {
+                    const std::size_t begin = scc_nodes.size();
+                    for (;;) {
+                        const std::uint32_t w = tarjan_stack.back();
+                        tarjan_stack.pop_back();
+                        on_stack[w] = 0;
+                        scc_nodes.push_back(w);
+                        if (w == u) {
+                            break;
+                        }
+                    }
+                    scc_ranges.emplace_back(begin, scc_nodes.size());
+                }
+
+                const std::uint32_t finished_low = low[u];
+                call_stack.pop_back();
+                if (!call_stack.empty()) {
+                    const std::uint32_t parent = call_stack.back().u;
+                    if (finished_low < low[parent]) {
+                        low[parent] = finished_low;
+                    }
+                }
+            }
+        }
+
+        // Reverse SCC order gives referrer-before-dependee topological order.
+        // Break cycles deterministically: youngest birth_cycle first, then start addr.
+        std::vector<AllocHeader*> order;
+        order.reserve(count);
+        for (std::size_t r = scc_ranges.size(); r > 0; --r) {
+            const auto [begin, end] = scc_ranges[r - 1];
+            if (end - begin > 1) {
+                std::sort(scc_nodes.begin() + static_cast<std::ptrdiff_t>(begin),
+                          scc_nodes.begin() + static_cast<std::ptrdiff_t>(end),
+                          [&](std::uint32_t a, std::uint32_t b) noexcept {
+                              const std::uint32_t ba = entries[a].hdr->birth_cycle;
+                              const std::uint32_t bb = entries[b].hdr->birth_cycle;
+                              if (ba != bb) {
+                                  return ba > bb;
+                              }
+                              return entries[a].start < entries[b].start;
+                          });
+            }
+            for (std::size_t k = begin; k < end; ++k) {
+                order.push_back(entries[scc_nodes[k]].hdr);
+            }
+        }
+
+        two_phase_linear(order.data(), order.size());
+    } catch (...) {
+        // Fallback preserves noexcept and two-phase mapping safety under OOM.
+        two_phase_linear(headers, count);
+    }
+}
+
 std::size_t Collector::process_deletes() noexcept {
     return process_deletes_impl(true, nullptr);
 }
@@ -1593,21 +1914,55 @@ std::size_t Collector::process_deletes_impl(bool emit_log, std::uint64_t* out_de
         }
     }
 
-    std::size_t deleted = 0;
+    constexpr std::size_t kInlineCap = 64;
+    AllocHeader* inline_buf[kInlineCap];
+    std::vector<AllocHeader*> heap_buf;
+    std::size_t inline_len = 0;
+    bool use_heap = false;
+
     while (list != nullptr) {
         AllocHeader* hdr = list;
         list = list->delete_next;
         hdr->delete_next = nullptr;
 
-        if (hdr->desc != nullptr && hdr->desc->destroy != nullptr && hdr->payload != nullptr) {
-            hdr->desc->destroy(hdr->payload);
+        if (!use_heap) {
+            if (inline_len < kInlineCap) {
+                inline_buf[inline_len++] = hdr;
+                continue;
+            }
+            try {
+                heap_buf.reserve(kInlineCap * 2);
+                heap_buf.insert(heap_buf.end(), inline_buf, inline_buf + inline_len);
+                heap_buf.push_back(hdr);
+                use_heap = true;
+                continue;
+            } catch (...) {
+                // On OOM, destroy immediately to stay noexcept without leaking.
+                if (hdr->desc != nullptr && hdr->desc->destroy != nullptr && hdr->payload != nullptr) {
+                    hdr->desc->destroy(hdr->payload);
+                }
+                allocator_.deallocate(hdr);
+                continue;
+            }
         }
-        allocator_.deallocate(hdr);
-        ++deleted;
+        try {
+            heap_buf.push_back(hdr);
+        } catch (...) {
+            if (hdr->desc != nullptr && hdr->desc->destroy != nullptr && hdr->payload != nullptr) {
+                hdr->desc->destroy(hdr->payload);
+            }
+            allocator_.deallocate(hdr);
+        }
     }
-    // Publish reclaimed slots back to central batch lists so worker TLABs can
-    // reuse them immediately without extra slab mmaps.
-    allocator_.flush_thread_cache();
+
+    std::size_t deleted = 0;
+    if (use_heap) {
+        deleted = heap_buf.size();
+        destroy_and_deallocate_batch(heap_buf.data(), deleted);
+    } else {
+        deleted = inline_len;
+        destroy_and_deallocate_batch(inline_buf, deleted);
+    }
 
     const std::uint64_t delete_us = now_us() - delete_start;
     if (out_delete_us != nullptr) {
@@ -1673,6 +2028,12 @@ std::size_t Collector::drain_all_impl(bool is_exit) noexcept {
             continue;
         }
 
+        constexpr std::size_t kInlineCap = 64;
+        AllocHeader* inline_buf[kInlineCap];
+        std::vector<AllocHeader*> heap_buf;
+        std::size_t inline_len = 0;
+        bool use_heap = false;
+
         while (list != nullptr) {
             AllocHeader* hdr = list;
             list = hdr->track_next;
@@ -1688,12 +2049,37 @@ std::size_t Collector::drain_all_impl(bool is_exit) noexcept {
                         std::memory_order_acquire)) {
                     accumulate_gen_stats(gen, hdr->birth_cycle, hdr->block_size,
                                          cur_cycle, tenuring_threshold, false);
-                    if (hdr->desc != nullptr && hdr->desc->destroy != nullptr &&
-                        hdr->payload != nullptr) {
-                        hdr->desc->destroy(hdr->payload);
+                    if (!use_heap) {
+                        if (inline_len < kInlineCap) {
+                            inline_buf[inline_len++] = hdr;
+                            continue;
+                        }
+                        try {
+                            heap_buf.reserve(kInlineCap * 2);
+                            heap_buf.insert(heap_buf.end(), inline_buf, inline_buf + inline_len);
+                            heap_buf.push_back(hdr);
+                            use_heap = true;
+                            continue;
+                        } catch (...) {
+                            if (hdr->desc != nullptr && hdr->desc->destroy != nullptr &&
+                                hdr->payload != nullptr) {
+                                hdr->desc->destroy(hdr->payload);
+                            }
+                            allocator_.deallocate(hdr);
+                            ++total_drained;
+                            continue;
+                        }
                     }
-                    allocator_.deallocate(hdr);
-                    ++total_drained;
+                    try {
+                        heap_buf.push_back(hdr);
+                    } catch (...) {
+                        if (hdr->desc != nullptr && hdr->desc->destroy != nullptr &&
+                            hdr->payload != nullptr) {
+                            hdr->desc->destroy(hdr->payload);
+                        }
+                        allocator_.deallocate(hdr);
+                        ++total_drained;
+                    }
                     continue;
                 }
             }
@@ -1702,7 +2088,15 @@ std::size_t Collector::drain_all_impl(bool is_exit) noexcept {
             }
         }
 
-        allocator_.flush_thread_cache();
+        if (use_heap) {
+            total_drained += heap_buf.size();
+            destroy_and_deallocate_batch(heap_buf.data(), heap_buf.size());
+        } else if (inline_len > 0) {
+            total_drained += inline_len;
+            destroy_and_deallocate_batch(inline_buf, inline_len);
+        } else {
+            allocator_.flush_thread_cache();
+        }
     }
 
     const std::uint64_t drain_us = now_us() - drain_start;

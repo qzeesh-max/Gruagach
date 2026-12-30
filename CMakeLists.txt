@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(GRUAGACH_ENABLE_COVERAGE "Enable GCC gcov coverage instrumentation" OFF)
 option(GRUAGACH_ENABLE_LSAN "Enable LeakSanitizer (-fsanitize=leak)" OFF)
+option(GRUAGACH_ENABLE_ASAN_UBSAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(GRUAGACH_BUILD_BENCHMARKS "Build performance benchmarks" ON)
 
 set(GRUAGACH_COMPILE_OPTIONS
@@ -48,6 +49,11 @@ if(GRUAGACH_ENABLE_LSAN)
     target_link_options(gruagach PUBLIC -fsanitize=leak)
 endif()
 
+if(GRUAGACH_ENABLE_ASAN_UBSAN)
+    target_compile_options(gruagach PUBLIC -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all)
+    target_link_options(gruagach PUBLIC -fsanitize=address,undefined)
+endif()
+
 enable_testing()
 
 function(gruagach_add_test target source)
@@ -68,6 +74,7 @@ gruagach_add_test(test_gc_multithreaded tests/test_gc_multithreaded.cpp)
 gruagach_add_test(test_gc_drain tests/test_gc_drain.cpp)
 gruagach_add_test(test_gc_exit_drain tests/test_gc_exit_drain.cpp)
 gruagach_add_test(test_gc_logging tests/test_gc_logging.cpp)
+gruagach_add_test(test_gc_destruction_order tests/test_gc_destruction_order.cpp)
 
 add_executable(gruagach_demo examples/demo.cpp)
 target_link_libraries(gruagach_demo PRIVATE gruagach)

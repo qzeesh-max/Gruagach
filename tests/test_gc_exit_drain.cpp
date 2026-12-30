@@ -24,6 +24,42 @@ std::atomic<int> g_wrong_pid_dtors{0};
 std::atomic<int> g_raw_buffers_alive{0};
 std::atomic<int> g_aborted_dtors{0};
 std::atomic<int> g_reentrant_spawned{0};
+std::atomic<int> g_dep_order_failures{0};
+std::atomic<int> g_dep_seq{0};
+
+struct ExitDepNode : gruagach::Collectable {
+    const char* name = "";
+    bool alive = false;
+    int seq = -1;
+    std::string tag;
+    int* buf = nullptr;
+    GC_PTR(ExitDepNode) dep;
+
+    explicit ExitDepNode(const char* n) : name(n), alive(true), tag(std::string("dep-") + n) {
+        buf = new int[32]{};
+        buf[0] = 0x5A5A;
+        g_constructed.fetch_add(1, std::memory_order_relaxed);
+        g_raw_buffers_alive.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~ExitDepNode() {
+        if (gruagach::current_process_id() != g_main_pid) {
+            g_wrong_pid_dtors.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (dep != nullptr) {
+            // Referrer MUST be destroyed while dependee is still alive & intact.
+            if (!dep->alive || dep->buf == nullptr || dep->buf[0] != 0x5A5A || dep->tag.empty()) {
+                g_dep_order_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        seq = g_dep_seq.fetch_add(1, std::memory_order_relaxed);
+        alive = false;
+        delete[] buf;
+        buf = nullptr;
+        g_raw_buffers_alive.fetch_sub(1, std::memory_order_relaxed);
+        g_destroyed.fetch_add(1, std::memory_order_relaxed);
+    }
+};
 
 struct ExitNode : gruagach::Collectable {
     int id = 0;
@@ -141,13 +177,14 @@ void verify_exit_drain() noexcept {
     const int raw_alive = g_raw_buffers_alive.load(std::memory_order_relaxed);
     const int aborted_dtors = g_aborted_dtors.load(std::memory_order_relaxed);
     const int spawned = g_reentrant_spawned.load(std::memory_order_relaxed);
+    const int dep_failures = g_dep_order_failures.load(std::memory_order_relaxed);
 
     if (constructed <= 0 || destroyed != constructed || wrong_pid != 0 ||
-        raw_alive != 0 || aborted_dtors != 0 || spawned != 3) {
+        raw_alive != 0 || aborted_dtors != 0 || spawned != 3 || dep_failures != 0) {
         std::fprintf(stderr,
                      "verify_exit_drain FAILED: constructed=%d destroyed=%d "
-                     "wrong_pid=%d raw_alive=%d aborted_dtors=%d spawned=%d\n",
-                     constructed, destroyed, wrong_pid, raw_alive, aborted_dtors, spawned);
+                     "wrong_pid=%d raw_alive=%d aborted_dtors=%d spawned=%d dep_failures=%d\n",
+                     constructed, destroyed, wrong_pid, raw_alive, aborted_dtors, spawned, dep_failures);
         std::_Exit(1);
     }
     std::printf("test_gc_exit_drain: ALL PASSED (auto-drained %d objects on exit)\n", destroyed);
@@ -233,6 +270,13 @@ int main() {
     auto* reentrant = GC_NEW(ExitReentrantObj, 3);
     (void)reentrant;
 
-    // Return with all 1,328 live objects still managed by Gruagach.
+    // 7. Dependency DAG chain (A -> B -> C) verified during automatic exit drain.
+    auto* dep_c = GC_NEW(ExitDepNode, "C");
+    auto* dep_b = GC_NEW(ExitDepNode, "B");
+    auto* dep_a = GC_NEW(ExitDepNode, "A");
+    dep_a->dep = dep_b;
+    dep_b->dep = dep_c;
+
+    // Return with all 1,331 live objects still managed by Gruagach.
     return 0;
 }

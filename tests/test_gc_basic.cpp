@@ -113,8 +113,13 @@ static GraphNode* g_global_root = nullptr;
 
 // Overwrite unused stack space below the current frame to avoid stale dead
 // stack-slot retention during deterministic unit tests.
-[[gnu::noinline]] void scrub_stack() {
-    volatile std::uintptr_t buf[512]{};
+#if defined(__SANITIZE_ADDRESS__)
+[[gnu::noinline, gnu::no_sanitize_address]]
+#else
+[[gnu::noinline]]
+#endif
+void scrub_stack() {
+    volatile std::uintptr_t buf[2048]{};
     asm volatile("" : : "r"(buf) : "memory");
 }
 

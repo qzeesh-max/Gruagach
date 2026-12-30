@@ -22,6 +22,7 @@ struct CollectorConfig {
     bool scan_globals = true;
     std::size_t auto_collect_threshold_bytes = 0;  // 0 = manual collection
     bool drain_on_exit = true;
+    bool ordered_destruction = true;
     GcLogConfig log{};
 };
 
@@ -150,6 +151,7 @@ private:
     CollectionStats finish_cycle_from_pipe(const ForkCycle& cycle) noexcept;
     std::size_t process_deletes_impl(bool emit_log, std::uint64_t* out_delete_us) noexcept;
     std::size_t drain_all_impl(bool is_exit) noexcept;
+    void destroy_and_deallocate_batch(AllocHeader** headers, std::size_t count) noexcept;
     std::uint64_t uptime_us() const noexcept;
 
 #if !defined(_WIN32)

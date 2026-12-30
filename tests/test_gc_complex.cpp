@@ -147,8 +147,13 @@ struct ReentrantDtor {
 
 static ChainNode* g_unscanned_global = nullptr;
 
-[[gnu::noinline]] void scrub_stack() {
-    volatile std::uintptr_t buf[512]{};
+#if defined(__SANITIZE_ADDRESS__)
+[[gnu::noinline, gnu::no_sanitize_address]]
+#else
+[[gnu::noinline]]
+#endif
+void scrub_stack() {
+    volatile std::uintptr_t buf[2048]{};
     asm volatile("" : : "r"(buf) : "memory");
 }
 

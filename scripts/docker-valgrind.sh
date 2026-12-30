@@ -75,7 +75,22 @@ exec docker run --rm \
         cat /tmp/gc_log_stderr.txt
 
         echo ""
-        echo "=== 2. LeakSanitizer (ALL 11 test suites + demo) ==="
+        echo "=== 2. AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer (ALL 13 test suites + demo) ==="
+        cmake -S /workspace -B /tmp/gruagach-asan-build -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DGRUAGACH_ENABLE_ASAN_UBSAN=ON \
+            -DGRUAGACH_BUILD_BENCHMARKS=OFF
+        cmake --build /tmp/gruagach-asan-build --parallel 2
+        ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=0:abort_on_error=1 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir /tmp/gruagach-asan-build --output-on-failure -V
+        ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=0:abort_on_error=1 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/gruagach-asan-build/gruagach_demo
+
+        echo ""
+        echo "=== 3. LeakSanitizer (ALL 13 test suites + demo) ==="
         cmake -S /workspace -B /tmp/gruagach-lsan-build -G Ninja \
             -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_BUILD_TYPE=Debug \
